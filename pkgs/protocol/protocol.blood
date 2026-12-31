@@ -1,0 +1,333 @@
+/// Shared wire protocol for the biomonitoring system.
+///
+/// Two NNG channels carry everything:
+///
+/// * **control** - `req0`/`rep0`, one JSON request and one JSON reply per exchange.
+/// * **data** - `pub0`/`sub0`, each message is `<topic> <json payload>` where the topic is
+///   `biomon/<module>/<signal>` (e.g. `biomon/tgam/attention`).
+///
+/// Signals published by a module (payload is `SignalValue { v, ts_ms }` unless noted):
+/// `attention`, `meditation`, `delta`, `theta`, `alpha_low`, `alpha_high`, `beta_low`,
+/// `beta_high`, `gamma_low`, `gamma_high`, `blink`, `raw`, `poor_signal`, `status`
+/// (`ModuleStatus`), and `eeg` (`EegBands` - all eight bands in one message).
+namespace protocol
+
+pub const VERSION: str = "0.1.0"
+pub const SERVER_NAME: str = "biomon-server"
+pub const TOPIC_PREFIX: str = "biomon"
+
+// Default network endpoints (all loopback TCP, every one overrideable on the command line).
+pub const DEFAULT_CONTROL_URL: str = "tcp://127.0.0.1:5555"
+pub const DEFAULT_DATA_URL: str = "tcp://127.0.0.1:5556"
+pub const DEFAULT_TGAM_REQ_URL: str = "tcp://127.0.0.1:5561"
+pub const DEFAULT_TGAM_PUB_URL: str = "tcp://127.0.0.1:5560"
+pub const DEFAULT_MOCK_REQ_URL: str = "tcp://127.0.0.1:5571"
+pub const DEFAULT_MOCK_PUB_URL: str = "tcp://127.0.0.1:5570"
+
+/// Standard device type identifiers reported in `ModuleStatus.device`.
+pub const DEVICE_TGAM_EEG: str = "tgam_eeg"
+pub const DEVICE_SYNTHETIC_MOCK: str = "synthetic_eeg_mock"
+
+/// RF-USB dongle default: /dev/ttyUSB0 at 115200 8N1. A direct Bluetooth SPP headset
+/// uses 57600 8N1 instead (pass `--port` / `--baud` to `biomon-tgam`).
+pub const DEFAULT_SERIAL_PORT: str = "/dev/ttyUSB0"
+pub const DEFAULT_BAUD: u32 = 115200
+
+/// Timeouts (ms) used when the server talks to a module's control socket or a module
+/// talks to a serial port.
+pub const MODULE_SEND_TIMEOUT_MS: i32 = 300
+pub const MODULE_RECV_TIMEOUT_MS: i32 = 1500
+pub const MODULE_CONNECT_TIMEOUT_MS: i32 = 3000
+
+/// Module states.
+pub const STATE_DISCONNECTED: str = "disconnected"
+/// The RF dongle is scanning for the headset (or the module is waiting for the dongle).
+pub const STATE_SEARCHING: str = "searching"
+pub const STATE_CONNECTED: str = "connected"
+pub const STATE_NO_CONTACT: str = "no_contact"
+pub const STATE_ERROR: str = "error"
+
+/// RF dongle modes for `biomon-tgam` (auto = detect the dongle first, on = always
+/// send RF commands, off = direct serial / Bluetooth SPP headset).
+pub const RF_AUTO: str = "auto"
+pub const RF_ON: str = "on"
+pub const RF_OFF: str = "off"
+
+/// Control commands.
+pub const CMD_HELLO: str = "hello"
+pub const CMD_PING: str = "ping"
+pub const CMD_MODULE_LIST: str = "module.list"
+pub const CMD_MODULE_STATUS: str = "module.status"
+pub const CMD_MODULE_CONNECT: str = "module.connect"
+pub const CMD_MODULE_DISCONNECT: str = "module.disconnect"
+pub const CMD_MODULE_ATTACH: str = "module.attach"
+pub const CMD_MODULE_DETACH: str = "module.detach"
+pub const CMD_SIGNAL_LIST: str = "signal.list"
+
+/// Signal names (the last topic segment).
+pub const SIG_ATTENTION: str = "attention"
+pub const SIG_MEDITATION: str = "meditation"
+pub const SIG_DELTA: str = "delta"
+pub const SIG_THETA: str = "theta"
+pub const SIG_ALPHA_LOW: str = "alpha_low"
+pub const SIG_ALPHA_HIGH: str = "alpha_high"
+pub const SIG_BETA_LOW: str = "beta_low"
+pub const SIG_BETA_HIGH: str = "beta_high"
+pub const SIG_GAMMA_LOW: str = "gamma_low"
+pub const SIG_GAMMA_HIGH: str = "gamma_high"
+pub const SIG_EEG: str = "eeg"
+pub const SIG_BLINK: str = "blink"
+pub const SIG_RAW: str = "raw"
+pub const SIG_POOR_SIGNAL: str = "poor_signal"
+pub const SIG_STATUS: str = "status"
+
+/// All signals a TGAM1 EEG module offers.
+pub fn tgam_signals() -> Vec<str> {
+    [
+        SIG_ATTENTION
+        SIG_MEDITATION
+        SIG_EEG
+        SIG_DELTA
+        SIG_THETA
+        SIG_ALPHA_LOW
+        SIG_ALPHA_HIGH
+        SIG_BETA_LOW
+        SIG_BETA_HIGH
+        SIG_GAMMA_LOW
+        SIG_GAMMA_HIGH
+        SIG_BLINK
+        SIG_RAW
+        SIG_POOR_SIGNAL
+        SIG_STATUS
+    ]
+}
+
+/// Topic name for one module signal: `biomon/<module>/<signal>`.
+pub fn topic(module: str, signal: str) -> str {
+    "$TOPIC_PREFIX/$module/$signal"
+}
+
+/// Split `<topic> <payload>` into its two parts.
+pub fn split_message(text: str) -> Option<(str, str)> {
+    let idx = try {
+        text.find(" ")?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let head: view str = text[0..idx]
+    let tail: view str = text[idx + 1..]
+    .Some((head.to_owned(), tail.to_owned()))
+}
+
+/// JSON payload for one numeric signal.
+@derive(std.Json, Copy)
+pub struct SignalValue {
+    pub v: i64
+    pub ts_ms: u64
+}
+
+/// JSON payload of the combined `eeg` topic (all eight MindWave power bands).
+@derive(std.Json)
+pub struct EegBands {
+    pub module: str = ""
+    pub ts_ms: u64 = 0
+    pub delta: u32 = 0
+    pub theta: u32 = 0
+    pub alpha_low: u32 = 0
+    pub alpha_high: u32 = 0
+    pub beta_low: u32 = 0
+    pub beta_high: u32 = 0
+    pub gamma_low: u32 = 0
+    pub gamma_high: u32 = 0
+}
+
+/// Current module status, published on `biomon/<module>/status` and returned by control calls.
+@derive(std.Json)
+pub struct ModuleStatus {
+    pub module: str
+    pub kind: str = "eeg"
+    pub device: str = ""
+    pub state: str = "disconnected"
+    pub skin_contact: bool = false
+    pub poor_signal: u64 = 0
+    pub port: str = ""
+    /// Global headset id reported by the RF dongle, e.g. "0x0505" (empty when unknown).
+    pub headset_id: str = ""
+    pub message: str = ""
+    pub ts_ms: u64 = 0
+}
+
+pub fn ModuleStatus.is_connected(s: ModuleStatus) -> bool {
+    s.state == STATE_CONNECTED || s.state == STATE_NO_CONTACT
+}
+
+/// Control request arriving on the server's or module's rep socket.
+@derive(std.Json)
+pub struct ControlRequest {
+    pub cmd: str
+    pub module: str = ""
+    pub port: str = ""
+    /// `module.attach` only: where the new module's control/pub sockets live.
+    pub req_url: str = ""
+    pub pub_url: str = ""
+    pub kind: str = ""
+    pub device: str = ""
+    /// `module.connect` only: 2-byte global headset id for an RF dongle (`0` or empty =
+    /// auto-connect to any headset).
+    pub headset_id: str = ""
+}
+
+/// What the server advertises about one module in `module.list`.
+@derive(std.Json)
+pub struct ModuleInfo {
+    pub module: str
+    pub kind: str
+    pub device: str
+    pub online: bool
+    pub state: str
+    pub skin_contact: bool
+    pub poor_signal: u64
+    pub port: str
+    pub headset_id: str = ""
+    pub message: str
+    pub req_url: str
+    pub pub_url: str
+    pub signals: Vec<str>
+}
+
+/// Reply from a module to the server (`hello`, `status`, `connect`, `disconnect`).
+@derive(std.Json)
+pub struct ModuleReply {
+    pub ok: bool
+    pub module: str = ""
+    pub kind: str = "eeg"
+    pub device: str = ""
+    pub state: str = "disconnected"
+    pub skin_contact: bool = false
+    pub poor_signal: u64 = 0
+    pub port: str = ""
+    pub headset_id: str = ""
+    pub message: str = ""
+    pub error: str = ""
+    pub signals: Vec<str> = []
+    pub ts_ms: u64 = 0
+}
+
+/// Uniform control reply from the server to a client.
+@derive(std.Json)
+pub struct Response {
+    pub ok: bool
+    pub cmd: str = ""
+    pub server: str = ""
+    pub version: str = ""
+    pub module: str = ""
+    pub error: str = ""
+    pub modules: Vec<ModuleInfo> = []
+    pub status: Option<ModuleStatus> = Option.None
+    pub signals: Vec<str> = []
+}
+
+pub fn ModuleReply.to_status(r: ModuleReply) -> ModuleStatus {
+    ModuleStatus {
+        module: r.module.clone()
+        kind: r.kind.clone()
+        device: r.device.clone()
+        state: r.state.clone()
+        skin_contact: r.skin_contact
+        poor_signal: r.poor_signal
+        port: r.port.clone()
+        headset_id: r.headset_id.clone()
+        message: r.message.clone()
+        ts_ms: r.ts_ms
+    }
+}
+
+/// Format a 2-byte global headset id as "0x0505".
+pub fn headset_id_text(id: u16) -> str {
+    let hi: u8 = (id >> 8).to_u8()
+    let lo: u8 = (id & 0xFF).to_u8()
+    let bytes: [u8; 2] = [hi, lo]
+    "0x${std.enc.hex_str(bytes)}"
+}
+
+/// Parse a headset id from `0xABCD`, 4-digit hex (`ABCD`, `0505`), or decimal.
+/// Empty text, `auto` or `any` mean 0 (default `0xC2` auto-connect to any headset).
+pub fn parse_headset_id(text: str) -> Result<u16, str> {
+    let s = text.trim()
+    if s.is_empty() || s == "auto" || s == "any" {
+        return .Ok(0)
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex = s[2..]
+        if hex.is_empty() || hex.len() > 4 {
+            return .Err("invalid headset id (expected 0x0000..0xffff): $text")
+        }
+        return parse_hex_u16(hex, text)
+    }
+    // A 4-character string with any hex letter (e.g. "ABCD" from a headset label)
+    // is parsed as hexadecimal.
+    if s.len() == 4 && has_hex_letter(s) {
+        return parse_hex_u16(s, text)
+    }
+    let parsed = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid headset id: $text"),
+        std.Overflow {} => return .Err("invalid headset id: $text"),
+    }
+    if parsed > 65535 {
+        return .Err("headset id out of range (0..65535): $text")
+    }
+    .Ok(parsed.to_u16())
+}
+
+priv fn has_hex_letter(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_hex_u16(hex: str, orig: str) -> Result<u16, str> {
+    let v: u64 = 0
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let digit: u64 = 0
+        if c >= '0' && c <= '9' {
+            digit = (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            digit = (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            digit = (c - 'A' + 10).to_u64()
+        } else {
+            return .Err("invalid headset id (expected hex digits): $orig")
+        }
+        v = (v << 4) | digit
+    }
+    .Ok(v.to_u16())
+}
+
+/// Encode a numeric signal with its topic.
+pub fn signal_message(module: str, signal: str, value: i64, ts_ms: u64) -> str {
+    let t = topic(module, signal)
+    let j = std.json.encode(SignalValue { v: value, ts_ms: ts_ms })
+    "$t $j"
+}
+
+/// Encode the combined EEG bands message with its topic.
+pub fn eeg_message(b: EegBands) -> str {
+    let t = topic(b.module, SIG_EEG)
+    let j = std.json.encode(b)
+    "$t $j"
+}
+
+/// Encode a module status message with its topic.
+pub fn status_message(s: ModuleStatus) -> str {
+    let t = topic(s.module, SIG_STATUS)
+    let j = std.json.encode(s)
+    "$t $j"
+}
+

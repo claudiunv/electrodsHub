@@ -1,0 +1,36 @@
+namespace biomon.mock
+
+test "parse_args defaults" {
+    let args: Vec<str> = []
+    match parse_args(args) {
+        .Ok(a) => {
+            assert a.id == "mock"
+            assert a.port == "mock://synthetic"
+            assert a.req_url == protocol.DEFAULT_MOCK_REQ_URL
+            assert a.pub_url == protocol.DEFAULT_MOCK_PUB_URL
+            assert !a.help
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args custom values" {
+    let args: Vec<str> = ["--id", "eeg_sim", "--port", "mock://x", "--req", "tcp://127.0.0.1:7012", "--pub", "tcp://127.0.0.1:7013"]
+    match parse_args(args) {
+        .Ok(a) => {
+            assert a.id == "eeg_sim"
+            assert a.port == "mock://x"
+            assert a.req_url == "tcp://127.0.0.1:7012"
+            assert a.pub_url == "tcp://127.0.0.1:7013"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args rejects unknown option" {
+    let bad: Vec<str> = ["--nope"]
+    match parse_args(bad) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("unknown argument"),
+    }
+}

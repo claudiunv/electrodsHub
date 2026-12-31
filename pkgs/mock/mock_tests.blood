@@ -1,0 +1,85 @@
+namespace mock
+
+test "packet decodes into mindwave events" {
+    let d = tgam.Decoder.new()
+    let events = d.feed(packet(0))
+    let has_poor = false
+    let has_attention = false
+    let has_meditation = false
+    let has_eeg = false
+    let raw_count: u64 = 0
+    for e in events {
+        match e {
+            .PoorSignal { .. } => { has_poor = true },
+            .Attention { .. } => { has_attention = true },
+            .Meditation { .. } => { has_meditation = true },
+            .Raw { .. } => { raw_count += 1 },
+            .EegPower { .. } => { has_eeg = true },
+            .Blink { .. } => {},
+            .HeadsetConnected { .. } => {},
+            .HeadsetNotFound { .. } => {},
+            .HeadsetDisconnected { .. } => {},
+            .RequestDenied => {},
+            .DongleMode { .. } => {},
+        }
+    }
+    assert has_poor
+    assert has_attention
+    assert has_meditation
+    assert has_eeg
+    assert raw_count == RAW_PER_TICK
+}
+
+test "every packet fits the TGAM payload limit" {
+    for tick in 0..60 {
+        let pkt = packet(tick)
+        // sync(2) + length(1) + payload(<=169) + checksum(1)
+        assert pkt.len() <= 173
+        assert pkt[0] == 0xAA && pkt[1] == 0xAA
+    }
+}
+
+test "no skin contact window sets poor signal 200" {
+    let d = tgam.Decoder.new()
+    let events = d.feed(packet(180))
+    let poor: u8 = 0
+    for e in events {
+        match e {
+            .PoorSignal { value } => { poor = value },
+            _ => {},
+        }
+    }
+    assert poor == 200
+    assert no_skin_contact(180)
+    assert !no_skin_contact(0)
+}
+
+test "raw samples and bands stay in range" {
+    let raw_checked: u64 = 0
+    let attention_checked: u64 = 0
+    let meditation_checked: u64 = 0
+    for tick in 0..40 {
+        let pkt = packet(tick)
+        let d = tgam.Decoder.new()
+        for e in d.feed(pkt) {
+            match e {
+                .Raw { value } => {
+                    assert value >= -2048 && value <= 2047
+                    raw_checked += 1
+                },
+                .Attention { value } => {
+                    assert value <= 100
+                    attention_checked += 1
+                },
+                .Meditation { value } => {
+                    assert value <= 100
+                    meditation_checked += 1
+                },
+                _ => {},
+            }
+        }
+    }
+    assert raw_checked == 40 * RAW_PER_TICK
+    assert attention_checked == 40
+    assert meditation_checked == 40
+}

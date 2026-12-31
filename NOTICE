@@ -1,0 +1,54 @@
+ElectrodsHub — Legal Notices, Third-Party Licenses & Disclaimers
+================================================================
+
+1. Project License (MPL-2.0)
+----------------------------
+SPDX-License-Identifier: MPL-2.0
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+repository, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+See the `LICENSE` file in the root directory for the full text of the
+Mozilla Public License Version 2.0.
+
+
+2. Trademarks & Non-Affiliation Notice
+--------------------------------------
+NeuroSky® is a registered trademark of NeuroSky, Inc.
+MindWave™, MindWave Mobile™, ThinkGear™, and eSense™ are trademarks of
+NeuroSky, Inc.
+
+ElectrodsHub is an independent open-source project and is not affiliated
+with, endorsed by, sponsored by, or certified by NeuroSky, Inc. Any
+references to NeuroSky® products, protocols, or hardware models in this
+repository are strictly nominative and descriptive to indicate hardware
+interoperability.
+
+No proprietary NeuroSky® SDK libraries, drivers, firmware, graphics, or
+copyrighted documentation are included in or distributed with this project.
+The TGAM1 framing and RF-USB dongle command layer in `pkgs/tgam` is an
+independent clean-room implementation in Blood based on publicly documented
+serial framing specifications.
+
+
+3. Non-Medical & High-Risk Use Disclaimer
+-----------------------------------------
+ElectrodsHub and compatible consumer biosignal hardware are intended solely
+for research, education, wellness, and entertainment purposes.
+
+THIS SOFTWARE IS NOT A MEDICAL DEVICE AND HAS NOT BEEN EVALUATED OR CLEARED
+FOR CLINICAL, DIAGNOSTIC, OR THERAPEUTIC USE. Do not use this software or
+connected sensors for medical diagnosis, clinical patient monitoring, life-
+support systems, safety-critical controls, military or nuclear applications,
+or any environment in which software or sensor failure could result in
+personal injury or death.
+
+
+4. Third-Party Runtime Dependencies
+-----------------------------------
+- NNG (nanomsg-next-gen, dynamically linked via `libnng`):
+  Copyright 2018 Capitar IT Group BV; Copyright 2025 Staysail Systems, Inc.
+  Licensed under the MIT License (https://opensource.org/licenses/MIT).
+- LÖVE 2D Framework (optional client runtime):
+  Licensed under the zlib/libpng License (https://love2d.org/).

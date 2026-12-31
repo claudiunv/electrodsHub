@@ -1,0 +1,712 @@
+/// biomon-server: the NNG hub for the biomonitoring system.
+///
+/// Modules attach as NNG servers (rep + pub). The hub:
+///
+/// * subscribes to every module's pub socket and re-publishes the raw
+///   `<topic> <json>` messages to all clients on its own pub socket,
+/// * forwards client control requests (req/rep) to the addressed module and
+///   merges the module status into its registry,
+/// * caches the latest status per module so `module.list`/`module.status` still
+///   answer when a module process is not running (`online: false`).
+namespace biomon.server
+
+struct ModuleSpec {
+    id: str
+    kind: str
+    device: str
+    req_url: str
+    pub_url: str
+}
+
+struct ModuleLink {
+    id: str
+    kind: str
+    device: str
+    req_url: str
+    pub_url: str
+    sub_sock: nng.Socket
+    online: bool
+    status: protocol.ModuleStatus
+    signals: Vec<str>
+}
+
+struct Server {
+    control: nng.Socket
+    data: nng.Socket
+    links: Vec<ModuleLink>
+    verbose: bool
+}
+
+struct Args {
+    control_url: str
+    data_url: str
+    specs: Vec<ModuleSpec>
+    verbose: bool
+    help: bool
+}
+
+pub const STATUS_REQUEST: str = "{\"cmd\":\"status\"}"
+
+pub fn default_specs() -> Vec<ModuleSpec> {
+    [
+        ModuleSpec {
+            id: "tgam"
+            kind: "eeg"
+            device: protocol.DEVICE_TGAM_EEG
+            req_url: protocol.DEFAULT_TGAM_REQ_URL
+            pub_url: protocol.DEFAULT_TGAM_PUB_URL
+        },
+        ModuleSpec {
+            id: "mock"
+            kind: "eeg"
+            device: protocol.DEVICE_SYNTHETIC_MOCK
+            req_url: protocol.DEFAULT_MOCK_REQ_URL
+            pub_url: protocol.DEFAULT_MOCK_PUB_URL
+        },
+    ]
+}
+
+pub fn usage() -> str {
+    """
+    usage: biomon-server [options]
+
+    NNG hub for biometric modules (EEG / ECG / EMG).
+
+    Options:
+      --control <url>   client control rep socket (default tcp://127.0.0.1:5555)
+      --data <url>      client data pub socket (default tcp://127.0.0.1:5556)
+      --module <spec>   attach a module at startup as <id>:req=<url>,pub=<url>
+                          (repeatable; default: tgam and mock on their
+                          default ports)
+      --verbose           log control requests and status changes
+      --help              show this help
+
+    Clients send JSON requests to --control, e.g.
+      {"cmd":"module.list"}
+      {"cmd":"module.attach","module":"ecg1","req_url":"tcp://127.0.0.1:5581","pub_url":"tcp://127.0.0.1:5580","kind":"ecg"}
+      {"cmd":"module.connect","module":"tgam","port":"/dev/ttyUSB0"}
+    and subscribe to data topics on --data:  biomon/<module>/<signal>
+    """
+}
+
+pub fn parse_module_spec(text: str) -> Result<ModuleSpec, str> {
+    let id = ""
+    let rest = ""
+    match try { text.split_once(":")? } {
+        .Ok(p) => {
+            id = p.before.clone()
+            rest = p.after.clone()
+        },
+        .Err(_) => return .Err("module spec must be <id>:req=<url>,pub=<url>, got: $text"),
+    }
+    let req_url = ""
+    let pub_url = ""
+    for part in rest.split(",") {
+        match try { part.split_once("=")? } {
+            .Ok(kv) => {
+                if kv.before == "req" {
+                    req_url = kv.after.clone()
+                } else if kv.before == "pub" {
+                    pub_url = kv.after.clone()
+                } else {
+                    return .Err("unknown module spec field '${kv.before}' in: $text")
+                }
+            },
+            .Err(_) => return .Err("module spec field must be key=value, got: $part"),
+        }
+    }
+    if req_url.is_empty() {
+        return .Err("module spec needs req=<url>: $text")
+    }
+    if pub_url.is_empty() {
+        return .Err("module spec needs pub=<url>: $text")
+    }
+    .Ok(ModuleSpec {
+        id: id
+        kind: "eeg"
+        device: protocol.DEVICE_TGAM_EEG
+        req_url: req_url
+        pub_url: pub_url
+    })
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Args, str> {
+    let control_url = protocol.DEFAULT_CONTROL_URL.clone()
+    let data_url = protocol.DEFAULT_DATA_URL.clone()
+    let specs = Vec.new()
+    let verbose = false
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--control" {
+            if i + 1 >= args.len() {
+                return .Err("--control needs a URL")
+            }
+            control_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--data" {
+            if i + 1 >= args.len() {
+                return .Err("--data needs a URL")
+            }
+            data_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--module" {
+            if i + 1 >= args.len() {
+                return .Err("--module needs a spec like tgam:req=tcp://127.0.0.1:5561,pub=tcp://127.0.0.1:5560")
+            }
+            match parse_module_spec(args[i + 1]) {
+                .Ok(spec) => specs.push(spec.clone()),
+                .Err(msg) => return .Err(msg),
+            }
+            i += 2
+        } else if a == "--verbose" {
+            verbose = true
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            help = true
+            i += 1
+        } else {
+            return .Err("unknown argument: $a (try --help)")
+        }
+    }
+    if specs.len() == 0 {
+        let defaults = default_specs()
+        for spec in move defaults {
+            specs.push(spec)
+        }
+    }
+    .Ok(Args {
+        control_url: control_url
+        data_url: data_url
+        specs: specs
+        verbose: verbose
+        help: help
+    })
+}
+
+pub fn Server.open(control_url: str, data_url: str, move specs: Vec<ModuleSpec>, verbose: bool) -> Result<Server, str> needs { nng.Nng } {
+    let control = match nng.open_rep() {
+        .Ok(s) => s,
+        .Err(rc) => return .Err("cannot open control rep socket: ${nng.error_text(rc)}"),
+    }
+    let rc = nng.listen(control, control_url)
+    if rc != 0 {
+        let _ = nng.close(control)
+        return .Err("cannot listen on $control_url: ${nng.error_text(rc)}")
+    }
+    let data = match nng.open_pub() {
+        .Ok(s) => s,
+        .Err(rc) => {
+            let _ = nng.close(control)
+            return .Err("cannot open data pub socket: ${nng.error_text(rc)}")
+        },
+    }
+    let rc2 = nng.listen(data, data_url)
+    if rc2 != 0 {
+        let _ = nng.close(data)
+        let _ = nng.close(control)
+        return .Err("cannot listen on $data_url: ${nng.error_text(rc2)}")
+    }
+    let _ = nng.set_int(data, "send-buffer", 4096)
+
+    let links = Vec.new()
+    for spec in move specs {
+        let sub = match nng.open_sub() {
+            .Ok(s) => s,
+            .Err(rc) => {
+                let _ = nng.close(data)
+                let _ = nng.close(control)
+                return .Err("cannot open module sub socket for ${spec.id}: ${nng.error_text(rc)}")
+            },
+        }
+        let _ = nng.set_ms(sub, "reconnect-time-min", 50)
+        let _ = nng.set_ms(sub, "reconnect-time-max", 250)
+        let _ = nng.set_int(sub, "recv-buffer", 4096)
+        let rcs = nng.subscribe(sub, "")
+        if rcs != 0 {
+            let _ = nng.close(sub)
+            let _ = nng.close(data)
+            let _ = nng.close(control)
+            return .Err("cannot subscribe module ${spec.id}: ${nng.error_text(rcs)}")
+        }
+        let rcd = nng.dial(sub, spec.pub_url, nng.FLAG_NONBLOCK)
+        if rcd != 0 {
+            let _ = nng.close(sub)
+            let _ = nng.close(data)
+            let _ = nng.close(control)
+            return .Err("cannot attach to module ${spec.id} at ${spec.pub_url}: ${nng.error_text(rcd)}")
+        }
+        let status = protocol.ModuleStatus {
+            module: spec.id.clone()
+            kind: spec.kind.clone()
+            device: spec.device.clone()
+            state: protocol.STATE_DISCONNECTED
+            skin_contact: false
+            poor_signal: 0
+            port: ""
+            message: ""
+            ts_ms: 0
+        }
+        links.push(ModuleLink {
+            id: spec.id
+            kind: spec.kind
+            device: spec.device
+            req_url: spec.req_url
+            pub_url: spec.pub_url
+            sub_sock: sub
+            online: false
+            status: status
+            signals: protocol.tgam_signals()
+        })
+    }
+    .Ok(Server { control: control, data: data, links: links, verbose: verbose })
+}
+
+pub fn Server.close(mut srv: Server) needs { nng.Nng } {
+    for link in mut srv.links {
+        let _ = nng.close(link.sub_sock)
+    }
+    let _ = nng.close(srv.data)
+    let _ = nng.close(srv.control)
+}
+
+pub fn Server.find_link(srv: Server, module_id: str) -> Option<u64> {
+    for i in 0..srv.links.len() {
+        if srv.links[i].id == module_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ask a module for its current status and update the registry entry.
+pub fn ModuleLink.refresh(mut link: ModuleLink) -> Result<(), str> needs { nng.Nng, std.Unsafe } {
+    let reply_text = match nng.request(link.req_url, STATUS_REQUEST, protocol.MODULE_SEND_TIMEOUT_MS, protocol.MODULE_RECV_TIMEOUT_MS) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            link.online = false
+            return .Err(msg)
+        },
+    }
+    let parsed = try { std.json.decode<protocol.ModuleReply>(reply_text)? }
+    match parsed {
+        .Ok(reply) => {
+            link.online = true
+            link.status = reply.to_status()
+            link.signals = reply.signals.clone()
+            .Ok(())
+        },
+        .Err(_) => {
+            link.online = false
+            .Err("invalid status reply from ${link.id}")
+        },
+    }
+}
+
+/// Forward a control command to a module and update the registry entry.
+pub fn ModuleLink.command(mut link: ModuleLink, request_text: str) -> Result<(), str> needs { nng.Nng, std.Unsafe } {
+    let reply_text = match nng.request(link.req_url, request_text, protocol.MODULE_SEND_TIMEOUT_MS, protocol.MODULE_CONNECT_TIMEOUT_MS) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            link.online = false
+            return .Err(msg)
+        },
+    }
+    let parsed = try { std.json.decode<protocol.ModuleReply>(reply_text)? }
+    match parsed {
+        .Ok(reply) => {
+            link.online = true
+            link.status = reply.to_status()
+            link.signals = reply.signals.clone()
+            if reply.ok { .Ok(()) } else if reply.error.is_empty() { .Err("module command failed") } else { .Err(reply.error.clone()) }
+        },
+        .Err(_) => {
+            link.online = false
+            .Err("invalid reply from ${link.id}")
+        },
+    }
+}
+
+pub fn ModuleLink.info(link: ModuleLink) -> protocol.ModuleInfo {
+    protocol.ModuleInfo {
+        module: link.id.clone()
+        kind: link.status.kind.clone()
+        device: link.status.device.clone()
+        online: link.online
+        state: link.status.state.clone()
+        skin_contact: link.status.skin_contact
+        poor_signal: link.status.poor_signal
+        port: link.status.port.clone()
+        headset_id: link.status.headset_id.clone()
+        message: link.status.message.clone()
+        req_url: link.req_url.clone()
+        pub_url: link.pub_url.clone()
+        signals: link.signals.clone()
+    }
+}
+
+/// Attach a module at runtime: open a sub socket to its pub endpoint and register it.
+pub fn Server.attach(mut srv: Server, req: ControlRequestAttach) -> Result<(), str> needs { nng.Nng, std.Unsafe } {
+    if req.module.is_empty() {
+        return .Err("module is required")
+    }
+    if req.req_url.is_empty() {
+        return .Err("req_url is required")
+    }
+    if req.pub_url.is_empty() {
+        return .Err("pub_url is required")
+    }
+    if srv.find_link(req.module) is .Some(_) {
+        return .Err("module already attached: ${req.module}")
+    }
+    let sub = match nng.open_sub() {
+        .Ok(s) => s,
+        .Err(rc) => return .Err("cannot open module sub socket for ${req.module}: ${nng.error_text(rc)}"),
+    }
+    let _ = nng.set_ms(sub, "reconnect-time-min", 50)
+    let _ = nng.set_ms(sub, "reconnect-time-max", 250)
+    let _ = nng.set_int(sub, "recv-buffer", 4096)
+    let rcs = nng.subscribe(sub, "")
+    if rcs != 0 {
+        let _ = nng.close(sub)
+        return .Err("cannot subscribe module ${req.module}: ${nng.error_text(rcs)}")
+    }
+    let rcd = nng.dial(sub, req.pub_url, nng.FLAG_NONBLOCK)
+    if rcd != 0 {
+        let _ = nng.close(sub)
+        return .Err("cannot attach to module ${req.module} at ${req.pub_url}: ${nng.error_text(rcd)}")
+    }
+    let kind = if req.kind.is_empty() { "eeg" } else { req.kind.clone() }
+    let device = if req.device.is_empty() { "unknown" } else { req.device.clone() }
+    let status = protocol.ModuleStatus {
+        module: req.module.clone()
+        kind: kind.clone()
+        device: device.clone()
+        state: protocol.STATE_DISCONNECTED
+        skin_contact: false
+        poor_signal: 0
+        port: ""
+        message: ""
+        ts_ms: 0
+    }
+    srv.links.push(ModuleLink {
+        id: req.module.clone()
+        kind: kind
+        device: device
+        req_url: req.req_url.clone()
+        pub_url: req.pub_url.clone()
+        sub_sock: sub
+        online: false
+        status: status
+        signals: []
+    })
+    // Best effort: ask the module right away to fill identity, status and signals.
+    let idx = srv.links.len() - 1
+    let _ = srv.links[idx].refresh()
+    .Ok(())
+}
+
+/// Detach a module at runtime and close its subscription socket.
+pub fn Server.detach(mut srv: Server, module_id: str) -> Result<(), str> needs { nng.Nng } {
+    if srv.find_link(module_id) is .Some(idx) {
+        match try { srv.links.remove(idx)? } {
+            .Ok(link) => {
+                let _ = nng.close(link.sub_sock)
+                return .Ok(())
+            },
+            .Err(_) => return .Err("unknown module: $module_id"),
+        }
+    }
+    .Err("unknown module: $module_id")
+}
+
+pub fn Server.handle_control(mut srv: Server, text: str) -> str needs { nng.Nng, std.Unsafe } {
+    let req = try {
+        std.json.decode<protocol.ControlRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(protocol.Response { ok: false, error: "invalid JSON request" })
+        },
+    }
+    if req.cmd == protocol.CMD_PING {
+        return std.json.encode(protocol.Response { ok: true, cmd: "ping" })
+    }
+    if req.cmd == protocol.CMD_HELLO {
+        return std.json.encode(protocol.Response {
+            ok: true
+            cmd: "hello"
+            server: protocol.SERVER_NAME
+            version: protocol.VERSION
+        })
+    }
+    if req.cmd == protocol.CMD_MODULE_LIST {
+        let mods = Vec.new()
+        for link in mut srv.links {
+            let _ = link.refresh()
+            mods.push(link.info())
+        }
+        return std.json.encode(protocol.Response { ok: true, cmd: "module.list", modules: mods })
+    }
+    if req.cmd == protocol.CMD_MODULE_STATUS {
+        if req.module.is_empty() {
+            return std.json.encode(protocol.Response { ok: false, cmd: "module.status", error: "module is required" })
+        }
+        if srv.find_link(req.module) is .Some(idx) {
+            let _ = srv.links[idx].refresh()
+            let link = srv.links[idx]
+            return std.json.encode(protocol.Response {
+                ok: true
+                cmd: "module.status"
+                module: link.id.clone()
+                status: .Some(link.status.clone())
+            })
+        }
+        return std.json.encode(protocol.Response {
+            ok: false
+            cmd: "module.status"
+            module: req.module.clone()
+            error: "unknown module: ${req.module}"
+        })
+    }
+    if req.cmd == protocol.CMD_SIGNAL_LIST {
+        if req.module.is_empty() {
+            return std.json.encode(protocol.Response { ok: false, cmd: "signal.list", error: "module is required" })
+        }
+        if srv.find_link(req.module) is .Some(idx) {
+            let _ = srv.links[idx].refresh()
+            let link = srv.links[idx]
+            return std.json.encode(protocol.Response {
+                ok: true
+                cmd: "signal.list"
+                module: link.id.clone()
+                signals: link.signals.clone()
+            })
+        }
+        return std.json.encode(protocol.Response {
+            ok: false
+            cmd: "signal.list"
+            module: req.module.clone()
+            error: "unknown module: ${req.module}"
+        })
+    }
+    if req.cmd == protocol.CMD_MODULE_ATTACH {
+        let attach = ControlRequestAttach {
+            module: req.module.clone()
+            req_url: req.req_url.clone()
+            pub_url: req.pub_url.clone()
+            kind: req.kind.clone()
+            device: req.device.clone()
+        }
+        let result = srv.attach(attach)
+        if result is .Ok(_) {
+            let status: Option<protocol.ModuleStatus> = .None
+            if srv.find_link(req.module) is .Some(idx) {
+                status = .Some(srv.links[idx].status.clone())
+            }
+            return std.json.encode(protocol.Response {
+                ok: true
+                cmd: "module.attach"
+                module: req.module.clone()
+                status: status
+            })
+        }
+        let msg = match result {
+            .Ok(_) => "",
+            .Err(m) => m.clone(),
+        }
+        return std.json.encode(protocol.Response {
+            ok: false
+            cmd: "module.attach"
+            module: req.module.clone()
+            error: msg
+        })
+    }
+    if req.cmd == protocol.CMD_MODULE_DETACH {
+        let result = srv.detach(req.module)
+        if result is .Ok(_) {
+            return std.json.encode(protocol.Response { ok: true, cmd: "module.detach", module: req.module.clone() })
+        }
+        let msg = match result {
+            .Ok(_) => "",
+            .Err(m) => m.clone(),
+        }
+        return std.json.encode(protocol.Response {
+            ok: false
+            cmd: "module.detach"
+            module: req.module.clone()
+            error: msg
+        })
+    }
+    if req.cmd == protocol.CMD_MODULE_CONNECT || req.cmd == protocol.CMD_MODULE_DISCONNECT {
+        let cmd_name = req.cmd.clone()
+        if req.module.is_empty() {
+            return std.json.encode(protocol.Response { ok: false, cmd: cmd_name, error: "module is required" })
+        }
+        if srv.find_link(req.module) is .Some(idx) {
+            let command = if cmd_name == protocol.CMD_MODULE_CONNECT {
+                command_json(protocol.CMD_MODULE_CONNECT, req.port, req.headset_id)
+            } else {
+                command_json(protocol.CMD_MODULE_DISCONNECT, "", "")
+            }
+            let result = srv.links[idx].command(command)
+            let link = srv.links[idx]
+            match result {
+                .Ok(_) => return std.json.encode(protocol.Response {
+                    ok: true
+                    cmd: cmd_name
+                    module: link.id.clone()
+                    status: .Some(link.status.clone())
+                }),
+                .Err(msg) => return std.json.encode(protocol.Response {
+                    ok: false
+                    cmd: cmd_name
+                    module: link.id.clone()
+                    error: msg
+                    status: .Some(link.status.clone())
+                }),
+            }
+        }
+        return std.json.encode(protocol.Response {
+            ok: false
+            cmd: cmd_name
+            module: req.module.clone()
+            error: "unknown module: ${req.module}"
+        })
+    }
+    std.json.encode(protocol.Response { ok: false, cmd: req.cmd.clone(), error: "unknown command: ${req.cmd}" })
+}
+
+@derive(std.Json)
+struct ModuleCommand {
+    cmd: str
+    port: str = ""
+    headset_id: str = ""
+}
+
+/// Fields used by `module.attach` (a subset of the control request).
+@derive(std.Json)
+pub struct ControlRequestAttach {
+    pub module: str = ""
+    pub req_url: str = ""
+    pub pub_url: str = ""
+    pub kind: str = ""
+    pub device: str = ""
+}
+
+priv fn command_json(cmd: str, port: str, headset_id: str) -> str {
+    std.json.encode(ModuleCommand { cmd: cmd.clone(), port: port.clone(), headset_id: headset_id.clone() })
+}
+
+/// Parse a data message and update the link status when it is that module's status topic.
+priv fn ModuleLink.absorb(mut link: ModuleLink, bytes: [u8]) {
+    let text = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    match protocol.split_message(text) {
+        .Some((topic_name, payload)) => {
+            if topic_name == protocol.topic(link.id, protocol.SIG_STATUS) {
+                let parsed = try { std.json.decode<protocol.ModuleStatus>(payload)? }
+                match move parsed {
+                    .Ok(st) => {
+                        link.status = st
+                    },
+                    .Err(_) => {},
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// One pass of the hub event loop: serve every queued control request and forward every
+/// queued module message. Returns true when at least one item was handled.
+pub fn Server.pump(mut srv: Server) -> bool needs { nng.Nng, std.Unsafe, std.sys.Stdio } {
+    let did_work = false
+    // Control requests from clients.
+    loop {
+        let bytes = match nng.recv(srv.control, nng.FLAG_NONBLOCK) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        did_work = true
+        match try { bytes.to_str()? } {
+            .Ok(text) => {
+                let reply = srv.handle_control(text)
+                if srv.verbose {
+                    std.sys.Stdio.eprintln("[server] control <- $text")
+                    std.sys.Stdio.eprintln("[server] control -> $reply")
+                }
+                let _ = nng.send_text(srv.control, reply, 0)
+            },
+            .Err(_) => {
+                let reply = std.json.encode(protocol.Response { ok: false, error: "request is not valid UTF-8" })
+                let _ = nng.send_text(srv.control, reply, 0)
+            },
+        }
+    }
+    // Data from every module: forward verbatim to clients and absorb status updates.
+    let data_sock = srv.data
+    let verbose = srv.verbose
+    for link in mut srv.links {
+        loop {
+            let bytes = match nng.recv(link.sub_sock, nng.FLAG_NONBLOCK) {
+                .Ok(b) => b,
+                .Err(_) => break,
+            }
+            did_work = true
+            let was_online = link.online
+            link.online = true
+            link.absorb(bytes.view_of())
+            if verbose {
+                if !was_online {
+                    std.sys.Stdio.eprintln("[server] module ${link.id} is online")
+                }
+            }
+            let _ = nng.send_bytes(data_sock, bytes, 0)
+        }
+    }
+    did_work
+}
+
+pub fn Server.run(mut srv: Server) needs { nng.Nng, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let did_work = srv.pump()
+        if !did_work {
+            std.time.sleep(std.time.nanos(500_000))
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.Unsafe, nng.Nng } {
+        let args = match parse_args(std.os.args()) {
+            .Ok(a) => a,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("biomon-server: $msg")
+                return
+            },
+        }
+        if args.help {
+            std.sys.Stdio.eprintln(usage())
+            return
+        }
+        let srv = match Server.open(args.control_url, args.data_url, move args.specs, args.verbose) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("biomon-server: $msg")
+                return
+            },
+        }
+        std.sys.Stdio.eprintln("${protocol.SERVER_NAME} ${protocol.VERSION}")
+        std.sys.Stdio.eprintln("  client control: ${args.control_url}")
+        std.sys.Stdio.eprintln("  client data:    ${args.data_url}")
+        for link in srv.links {
+            std.sys.Stdio.eprintln("  module ${link.id}: req=${link.req_url} pub=${link.pub_url}")
+        }
+        srv.run()
+        srv.close()
+    }
+}

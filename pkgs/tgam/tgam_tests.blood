@@ -1,0 +1,251 @@
+namespace tgam
+
+priv fn expect_events(got: Vec<Event>, want: Vec<Event>) {
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+// A raw wave row is CODE 0x80, VLENGTH 0x02, then 2 big-endian bytes: 0x80 0x02 hi lo.
+priv fn raw_payload(hi: u8, lo: u8) -> Vec<u8> {
+    [CODE_RAW, 0x02, hi, lo]
+}
+
+test "decodes attention and meditation" {
+    let pkt = make_packet([0x04, 78, 0x05, 55])
+    let d = Decoder.new()
+    let events = d.feed(pkt)
+    expect_events(events, [Event.Attention { value: 78 }, Event.Meditation { value: 55 }])
+}
+
+test "decodes raw signed value" {
+    // VLENGTH 2, value 0xFFF4 = -12 as i16
+    let pkt = make_packet(raw_payload(0xFF, 0xF4))
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.Raw { value: -12 }])
+}
+
+test "decodes positive raw value" {
+    let pkt = make_packet(raw_payload(0x04, 0x00))
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.Raw { value: 1024 }])
+}
+
+test "decodes blink and poor signal" {
+    let pkt = make_packet([0x02, 0, 0x16, 200])
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.PoorSignal { value: 0 }, Event.Blink { strength: 200 }])
+}
+
+test "decodes eeg power bands" {
+    // CODE 0x83, VLENGTH 24, then 8 x 3-byte big-endian values 1..8
+    let payload: Vec<u8> = [
+        0x83, 0x18,
+        0x00, 0x00, 0x01,
+        0x00, 0x00, 0x02,
+        0x00, 0x00, 0x03,
+        0x00, 0x00, 0x04,
+        0x00, 0x00, 0x05,
+        0x00, 0x00, 0x06,
+        0x00, 0x00, 0x07,
+        0x00, 0x00, 0x08,
+    ]
+    let pkt = make_packet(payload)
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.EegPower {
+        delta: 1
+        theta: 2
+        alpha_low: 3
+        alpha_high: 4
+        beta_low: 5
+        beta_high: 6
+        gamma_low: 7
+        gamma_high: 8
+    }])
+}
+
+test "decodes large 24-bit band values" {
+    let payload: Vec<u8> = [
+        0x83, 0x18,
+        0xAB, 0xCD, 0xEF,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ]
+    let d = Decoder.new()
+    let events = d.feed(make_packet(payload))
+    assert events.len() == 1
+    match events[0] {
+        .EegPower { delta, .. } => assert delta == 0xABCDEF,
+        _ => assert false,
+    }
+}
+
+test "handles byte-by-byte chunks" {
+    let pkt = make_packet([0x04, 42, 0x80, 0x02, 0x00, 0x10])
+    let d = Decoder.new()
+    let all = Vec.new()
+    for i in 0..pkt.len() {
+        let chunk = pkt[i..i + 1]
+        let evs = d.feed(chunk)
+        for e in evs {
+            all.push(e)
+        }
+    }
+    expect_events(all, [Event.Attention { value: 42 }, Event.Raw { value: 16 }])
+}
+
+test "split across two chunks" {
+    let pkt = make_packet([0x05, 99])
+    let d = Decoder.new()
+    let a = d.feed(pkt[0..3])
+    assert a.len() == 0
+    let b = d.feed(pkt[3..])
+    expect_events(b, [Event.Meditation { value: 99 }])
+}
+
+test "skips noise before sync" {
+    let d = Decoder.new()
+    let noise = d.feed([0x01, 0x02, 0x03])
+    assert noise.len() == 0
+    let events = d.feed(make_packet([0x04, 7]))
+    expect_events(events, [Event.Attention { value: 7 }])
+}
+
+test "rejects bad checksum and resyncs" {
+    let bad = make_packet([0x04, 7])
+    bad[bad.len() - 1] ^= 0xFF
+    let d = Decoder.new()
+    let no_events = d.feed(bad)
+    assert no_events.len() == 0
+    let events = d.feed(make_packet([0x04, 8]))
+    expect_events(events, [Event.Attention { value: 8 }])
+}
+
+test "recovers from oversized length byte" {
+    let d = Decoder.new()
+    let junk = d.feed([0xAA, 0xAA, 0xC8])
+    assert junk.len() == 0
+    let events = d.feed(make_packet([0x04, 11]))
+    expect_events(events, [Event.Attention { value: 11 }])
+}
+
+test "recovers from lone sync byte before a valid frame" {
+    let d = Decoder.new()
+    let prefix = d.feed([0xAA])
+    assert prefix.len() == 0
+    // The leading 0xAA plus the frame's first sync completes the sync pair; the decoder
+    // then treats the second sync byte as a length (170 > 169) and resyncs on the next frame.
+    let _ = d.feed(make_packet([0x04, 1]))
+    let events = d.feed(make_packet([0x04, 12]))
+    expect_events(events, [Event.Attention { value: 12 }])
+}
+
+test "decode_payload ignores truncated rows" {
+    let events = Vec.new()
+    decode_payload([0x04], mut events)
+    assert events.len() == 0
+    decode_payload([0x80, 0x02, 0x01], mut events)
+    assert events.len() == 0
+    decode_payload([0x83, 0x18, 0x00, 0x01], mut events)
+    assert events.len() == 0
+}
+
+test "decode_payload skips unknown rows by their length" {
+    let events = Vec.new()
+    // unknown multi-byte code 0x99 with 2 value bytes, then meditation 9
+    decode_payload([0x04, 3, 0x99, 0x02, 0xAB, 0xCD, 0x05, 9], mut events)
+    expect_events(events, [Event.Attention { value: 3 }, Event.Meditation { value: 9 }])
+}
+
+test "decode_payload skips extended code levels" {
+    let events = Vec.new()
+    // 0x55 EXCODE + 0x04 (single byte) is an extended code, then a normal attention row
+    decode_payload([0x55, 0x04, 9, 0x04, 55], mut events)
+    expect_events(events, [Event.Attention { value: 55 }])
+}
+
+test "reset drops a partial frame" {
+    let pkt = make_packet([0x04, 5])
+    let d = Decoder.new()
+    let _ = d.feed(pkt[0..3])
+    d.reset()
+    expect_events(d.feed(make_packet([0x04, 6])), [Event.Attention { value: 6 }])
+}
+
+test "decodes dongle headset connected row 0xD0" {
+    // Official example: 0xAA 0xAA 0x04 0xD0 0x02 0x05 0x05 0x23
+    let pkt: Vec<u8> = [0xAA, 0xAA, 0x04, 0xD0, 0x02, 0x05, 0x05, 0x23]
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.HeadsetConnected { id: 0x0505 }])
+}
+
+test "decodes dongle headset not found row 0xD1 with id" {
+    // Payload 0xD1 0x02 0x05 0x05 (the NeuroSky app note prints 0xF2 as checksum, which
+    // does not match ~(sum) = 0x22; the decoder enforces the checksum).
+    let pkt = dongle_status_packet(CODE_HEADSET_NOT_FOUND, [0x05, 0x05])
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.HeadsetNotFound { id: .Some(0x0505) }])
+}
+
+test "decodes dongle headset not found row 0xD1 without id" {
+    // Payload 0xD1 0x00 (the app note prints 0xD9; correct checksum is 0x2E).
+    let pkt = dongle_status_packet(CODE_HEADSET_NOT_FOUND, [])
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.HeadsetNotFound { id: .None }])
+}
+
+test "rejects malformed dongle example from the app note" {
+    // 0xAA 0xAA 0x04 0xD1 0x02 0x05 0x05 0xF2 has a bad checksum and must be dropped.
+    let pkt: Vec<u8> = [0xAA, 0xAA, 0x04, 0xD1, 0x02, 0x05, 0x05, 0xF2]
+    let d = Decoder.new()
+    assert d.feed(pkt).len() == 0
+}
+
+test "decodes dongle headset disconnected row 0xD2" {
+    // Official example: 0xAA 0xAA 0x04 0xD2 0x02 0x05 0x05 0x21
+    let pkt: Vec<u8> = [0xAA, 0xAA, 0x04, 0xD2, 0x02, 0x05, 0x05, 0x21]
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.HeadsetDisconnected { id: 0x0505 }])
+}
+
+test "decodes dongle request denied row 0xD3" {
+    // Official example: 0xAA 0xAA 0x02 0xD3 0x00 0x2C
+    let pkt: Vec<u8> = [0xAA, 0xAA, 0x02, 0xD3, 0x00, 0x2C]
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.RequestDenied])
+}
+
+test "decodes dongle standby and scanning rows 0xD4" {
+    // Official examples: 0xAA 0xAA 0x03 0xD4 0x01 0x00 0x2A (standby),
+    //                      0xAA 0xAA 0x03 0xD4 0x01 0x01 0x29 (scanning)
+    let standby: Vec<u8> = [0xAA, 0xAA, 0x03, 0xD4, 0x01, 0x00, 0x2A]
+    let scanning: Vec<u8> = [0xAA, 0xAA, 0x03, 0xD4, 0x01, 0x01, 0x29]
+    let d = Decoder.new()
+    expect_events(d.feed(standby), [Event.DongleMode { scanning: false }])
+    expect_events(d.feed(scanning), [Event.DongleMode { scanning: true }])
+}
+
+test "dongle command builders" {
+    let auto = dongle_auto_connect()
+    assert auto.len() == 1 && auto[0] == 0xC2
+    let disc = dongle_disconnect()
+    assert disc.len() == 1 && disc[0] == 0xC1
+    let conn = dongle_connect(0x0001)
+    assert conn.len() == 3 && conn[0] == 0xC0 && conn[1] == 0x00 && conn[2] == 0x01
+    let conn2 = dongle_connect(0x0505)
+    assert conn2[1] == 0x05 && conn2[2] == 0x05
+}
+
+test "dongle_status_packet builds valid frames" {
+    let pkt = dongle_status_packet(CODE_DONGLE_MODE, [0x00])
+    let d = Decoder.new()
+    expect_events(d.feed(pkt), [Event.DongleMode { scanning: false }])
+    let pkt2 = dongle_status_packet(CODE_HEADSET_CONNECTED, [0x12, 0x34])
+    expect_events(d.feed(pkt2), [Event.HeadsetConnected { id: 0x1234 }])
+}

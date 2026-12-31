@@ -1,0 +1,11 @@
+Package {
+    name: "module"
+    version: "0.1.0"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "nng", allow_ffi: true }
+        Dep { name: "protocol" }
+        Dep { name: "tgam" }
+        Dep { name: "serial", allow_ffi: true }
+    ]
+}

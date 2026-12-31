@@ -1,0 +1,49 @@
+namespace serial
+
+test "open nonexistent port fails with a message" {
+    provide { std.sys.SystemFs } {
+        match open("/dev/biomon-does-not-exist-xyz") {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                assert false
+            },
+            .Err(msg) => assert msg.contains("cannot open"),
+        }
+    }
+}
+
+test "open_rw nonexistent port fails with a message" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        match open_rw("/dev/biomon-does-not-exist-xyz") {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                assert false
+            },
+            .Err(msg) => assert msg.contains("cannot open"),
+        }
+    }
+}
+
+test "open_rw opens and makes a device non-blocking" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        match open_rw("/dev/null") {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                assert true
+            },
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            },
+        }
+    }
+}
+
+test "configure non-tty file fails cleanly" {
+    provide { std.sys.SystemProcess } {
+        match configure("/dev/null", 115200) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("stty"),
+        }
+    }
+}

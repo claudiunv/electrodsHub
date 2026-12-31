@@ -1,0 +1,362 @@
+namespace biomon.server
+
+priv fn empty_server() -> Server {
+    Server {
+        control: nng.Socket { id: 0 }
+        data: nng.Socket { id: 0 }
+        links: []
+        verbose: false
+    }
+}
+
+priv fn empty_runtime() -> module.Runtime {
+    module.Runtime {
+        cfg: module.Config { id: "" }
+        ctrl: nng.Socket { id: 0 }
+        data: nng.Socket { id: 0 }
+        state: ""
+        skin_contact: false
+        poor_signal: 0
+        port: ""
+        headset_id: ""
+        message: ""
+        decoder: tgam.Decoder.new()
+        fd_raw: module.NO_FD
+        rf_sent: false
+        dongle_seen: false
+        pending_headset_id: 0
+        auto_deadline_ns: 0
+    }
+}
+
+priv fn open_runtime(move cfg: module.Config) -> module.Runtime needs { nng.Nng } {
+    match module.Runtime.open(cfg) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            empty_runtime()
+        },
+    }
+}
+
+priv fn open_server(control_url: str, data_url: str, move specs: Vec<ModuleSpec>) -> Server needs { nng.Nng } {
+    match Server.open(control_url, data_url, move specs, false) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            empty_server()
+        },
+    }
+}
+
+priv fn open_req_to(url: str) -> nng.Socket needs { nng.Nng } {
+    let s = match nng.open_req() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            nng.Socket { id: 0 }
+        },
+    }
+    assert nng.dial(s, url, 0) == 0
+    s
+}
+
+priv fn open_sub_to(prefix: str, url: str) -> nng.Socket needs { nng.Nng } {
+    let s = match nng.open_sub() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            nng.Socket { id: 0 }
+        },
+    }
+    assert nng.subscribe(s, prefix) == 0
+    assert nng.dial(s, url, 0) == 0
+    s
+}
+
+priv fn control_call(mut srv: Server, req: nng.Socket, text: str) -> str needs { nng.Nng, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    let _ = nng.send_text(req, text, 0)
+    loop (i: u64 = 0) {
+        if i >= 500 {
+            break ""
+        }
+        let _ = srv.pump()
+        match nng.recv(req, nng.FLAG_NONBLOCK) {
+            .Ok(b) => break b.into_str() ?? "",
+            .Err(_) => {
+                std.time.sleep(std.time.millis(1))
+                continue(i + 1)
+            },
+        }
+    }
+}
+
+priv fn sub_next(mut srv: Server, sub: nng.Socket) -> str needs { nng.Nng, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    loop (i: u64 = 0) {
+        if i >= 500 {
+            break ""
+        }
+        let _ = srv.pump()
+        match nng.recv(sub, nng.FLAG_NONBLOCK) {
+            .Ok(b) => break b.into_str() ?? "",
+            .Err(_) => {
+                std.time.sleep(std.time.millis(1))
+                continue(i + 1)
+            },
+        }
+    }
+}
+
+priv fn test_specs() -> Vec<ModuleSpec> {
+    [
+        ModuleSpec {
+            id: "mock"
+            kind: "eeg"
+            device: protocol.DEVICE_SYNTHETIC_MOCK
+            req_url: "inproc://biomon-srv-mod-req-1"
+            pub_url: "inproc://biomon-srv-mod-pub-1"
+        },
+    ]
+}
+
+priv fn open_rep_to(url: str) -> nng.Socket needs { nng.Nng } {
+    let s = match nng.open_rep() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            nng.Socket { id: 0 }
+        },
+    }
+    assert nng.listen(s, url) == 0
+    s
+}
+
+priv fn open_pub_on(url: str) -> nng.Socket needs { nng.Nng } {
+    let s = match nng.open_pub() {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            nng.Socket { id: 0 }
+        },
+    }
+    assert nng.listen(s, url) == 0
+    s
+}
+
+priv fn fake_module_reply(cmd: str) -> protocol.ModuleReply {
+    let state = "disconnected"
+    let skin = false
+    if cmd == protocol.CMD_MODULE_CONNECT {
+        state = "connected"
+        skin = true
+    }
+    protocol.ModuleReply {
+        ok: true
+        module: "mock"
+        kind: "eeg"
+        device: protocol.DEVICE_SYNTHETIC_MOCK
+        state: state
+        skin_contact: skin
+        poor_signal: 0
+        port: "mock://test"
+        message: ""
+        error: ""
+        signals: protocol.tgam_signals()
+        ts_ms: 0
+    }
+}
+
+/// Stands in for a module process: answers `count` control requests on `rep`.
+priv fn responder_loop(rep: nng.Socket, count: u64) needs { nng.Nng, std.Unsafe, std.sys.Clock } {
+    let handled: u64 = 0
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while handled < count && std.perf.now_ns() < deadline {
+        match nng.recv(rep, nng.FLAG_NONBLOCK) {
+            .Ok(bytes) => {
+                let text = try {
+                    bytes.to_str()?
+                } catch {
+                    std.Malformed { .. } => "{}",
+                }
+                let req = try {
+                    std.json.decode<protocol.ControlRequest>(text)?
+                } catch {
+                    std.json.Bad { .. } => protocol.ControlRequest { cmd: "" }
+                }
+                let reply = fake_module_reply(req.cmd)
+                let _ = nng.send_text(rep, std.json.encode(reply), 0)
+                handled += 1
+            },
+            .Err(_) => {
+                std.time.sleep(std.time.millis(1))
+            },
+        }
+    }
+}
+
+test "server forwards control and data between module and client" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.tasks.PoolTasks, std.os.Libc } {
+        let rep = open_rep_to("inproc://biomon-srv-mod-req-1")
+        let fake_pub = open_pub_on("inproc://biomon-srv-mod-pub-1")
+        let srv = open_server("inproc://biomon-srv-ctl-1", "inproc://biomon-srv-data-1", test_specs())
+        let req = open_req_to("inproc://biomon-srv-ctl-1")
+        let sub = open_sub_to("biomon/", "inproc://biomon-srv-data-1")
+        std.time.sleep(std.time.millis(30))
+
+        scope {
+            let responder = fork {
+                responder_loop(rep, 3)
+            }
+
+            let hello = control_call(mut srv, req, "{\"cmd\":\"hello\"}")
+            assert hello.contains("\"server\":\"biomon-server\"")
+            assert hello.contains("\"version\":\"0.1.0\"")
+
+            let list = control_call(mut srv, req, "{\"cmd\":\"module.list\"}")
+            assert list.contains("\"online\":true")
+            assert list.contains("\"state\":\"disconnected\"")
+            assert list.contains("\"module\":\"mock\"")
+
+            let conn = control_call(mut srv, req, "{\"cmd\":\"module.connect\",\"module\":\"mock\"}")
+            assert conn.contains("\"ok\":true")
+            assert conn.contains("\"state\":\"connected\"")
+            assert conn.contains("\"skin_contact\":true")
+
+            // The module publishes attention -> the hub forwards it unchanged to the client.
+            assert nng.send_text(fake_pub, "biomon/mock/attention {\"v\":42,\"ts_ms\":7}", 0) == 0
+            let got = sub_next(mut srv, sub)
+            assert got == "biomon/mock/attention {\"v\":42,\"ts_ms\":7}"
+
+            // The module publishes a status update -> the hub absorbs it and forwards it.
+            assert nng.send_text(fake_pub, "biomon/mock/status {\"module\":\"mock\",\"state\":\"no_contact\",\"skin_contact\":false,\"poor_signal\":200,\"headset_id\":\"0x0505\"}", 0) == 0
+            let got_status = sub_next(mut srv, sub)
+            assert got_status.starts_with("biomon/mock/status ")
+            assert srv.links[0].online
+            assert srv.links[0].status.state == protocol.STATE_NO_CONTACT
+            assert !srv.links[0].status.skin_contact
+            assert srv.links[0].status.headset_id == "0x0505"
+
+            let disc = control_call(mut srv, req, "{\"cmd\":\"module.disconnect\",\"module\":\"mock\"}")
+            assert disc.contains("\"ok\":true")
+            assert disc.contains("\"state\":\"disconnected\"")
+
+            std.tasks.Task.join_ok(responder)
+        }
+
+        let _ = nng.close(req)
+        let _ = nng.close(sub)
+        let _ = nng.close(fake_pub)
+        let _ = nng.close(rep)
+        srv.close()
+    }
+}
+
+test "server reports unknown modules, commands and bad JSON" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let srv = open_server("inproc://biomon-srv-ctl-2", "inproc://biomon-srv-data-2", test_specs())
+        let req = open_req_to("inproc://biomon-srv-ctl-2")
+        std.time.sleep(std.time.millis(30))
+
+        let unknown_mod = control_call(mut srv, req, "{\"cmd\":\"module.connect\",\"module\":\"nope\"}")
+        assert unknown_mod.contains("\"ok\":false")
+        assert unknown_mod.contains("unknown module: nope")
+
+        let unknown_cmd = control_call(mut srv, req, "{\"cmd\":\"bogus\"}")
+        assert unknown_cmd.contains("\"ok\":false")
+        assert unknown_cmd.contains("unknown command: bogus")
+
+        let bad_json = control_call(mut srv, req, "not json")
+        assert bad_json.contains("\"ok\":false")
+        assert bad_json.contains("invalid JSON request")
+
+        let missing_mod = control_call(mut srv, req, "{\"cmd\":\"module.status\"}")
+        assert missing_mod.contains("module is required")
+
+        let _ = nng.close(req)
+        srv.close()
+    }
+}
+
+test "module.attach and module.detach manage modules at runtime" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.tasks.PoolTasks, std.os.Libc } {
+        let no_specs: Vec<ModuleSpec> = []
+        let srv = open_server("inproc://biomon-srv-ctl-3", "inproc://biomon-srv-data-3", no_specs)
+        let req = open_req_to("inproc://biomon-srv-ctl-3")
+        let sub = open_sub_to("biomon/", "inproc://biomon-srv-data-3")
+        let fake_pub = open_pub_on("inproc://biomon-srv-mod-pub-3")
+        std.time.sleep(std.time.millis(30))
+
+        let empty_list = control_call(mut srv, req, "{\"cmd\":\"module.list\"}")
+        assert empty_list.contains("\"modules\":[]")
+
+        // Attach a live module whose control socket is not answering yet (no rep listener on
+        // the req URL): the attach succeeds and reports the module offline.
+        let attach = control_call(mut srv, req, "{\"cmd\":\"module.attach\",\"module\":\"ecg1\",\"req_url\":\"inproc://biomon-srv-mod-req-dead-3\",\"pub_url\":\"inproc://biomon-srv-mod-pub-3\",\"kind\":\"ecg\",\"device\":\"acme_ecg\"}")
+        assert attach.contains("\"ok\":true")
+        assert attach.contains("\"cmd\":\"module.attach\"")
+        assert attach.contains("\"kind\":\"ecg\"")
+        assert attach.contains("\"device\":\"acme_ecg\"")
+
+        let list = control_call(mut srv, req, "{\"cmd\":\"module.list\"}")
+        assert list.contains("\"module\":\"ecg1\"")
+        assert list.contains("\"kind\":\"ecg\"")
+        assert list.contains("\"online\":false")
+
+        // Data published on the attached module's pub socket reaches clients.
+        assert nng.send_text(fake_pub, "biomon/ecg1/heart_rate {\"v\":72,\"ts_ms\":5}", 0) == 0
+        let got = sub_next(mut srv, sub)
+        assert got == "biomon/ecg1/heart_rate {\"v\":72,\"ts_ms\":5}"
+        assert srv.links[0].online
+
+        let dupe = control_call(mut srv, req, "{\"cmd\":\"module.attach\",\"module\":\"ecg1\",\"req_url\":\"inproc://x\",\"pub_url\":\"inproc://y\"}")
+        assert dupe.contains("\"ok\":false")
+        assert dupe.contains("already attached")
+
+        let missing = control_call(mut srv, req, "{\"cmd\":\"module.attach\",\"module\":\"ecg2\"}")
+        assert missing.contains("\"ok\":false")
+        assert missing.contains("req_url is required")
+
+        let detach = control_call(mut srv, req, "{\"cmd\":\"module.detach\",\"module\":\"ecg1\"}")
+        assert detach.contains("\"ok\":true")
+        assert detach.contains("\"cmd\":\"module.detach\"")
+
+        let after = control_call(mut srv, req, "{\"cmd\":\"module.status\",\"module\":\"ecg1\"}")
+        assert after.contains("\"ok\":false")
+        assert after.contains("unknown module: ecg1")
+
+        let detach_missing = control_call(mut srv, req, "{\"cmd\":\"module.detach\",\"module\":\"nope\"}")
+        assert detach_missing.contains("\"ok\":false")
+        assert detach_missing.contains("unknown module: nope")
+
+        let _ = nng.close(req)
+        let _ = nng.close(sub)
+        let _ = nng.close(fake_pub)
+        srv.close()
+    }
+}
+
+test "module connect command forwards port and headset_id" {
+    let cmd = command_json(protocol.CMD_MODULE_CONNECT, "/dev/ttyUSB0", "0x0505")
+    assert cmd.contains("\"cmd\":\"module.connect\"")
+    assert cmd.contains("\"port\":\"/dev/ttyUSB0\"")
+    assert cmd.contains("\"headset_id\":\"0x0505\"")
+    let disc = command_json(protocol.CMD_MODULE_DISCONNECT, "", "")
+    assert disc.contains("\"cmd\":\"module.disconnect\"")
+    assert disc.contains("\"port\":\"\"")
+    assert disc.contains("\"headset_id\":\"\"")
+}
+
+test "default_specs distinguishes hardware tgam and synthetic mock devices" {
+    let specs = default_specs()
+    assert specs.len() == 2
+    assert specs[0].id == "tgam"
+    assert specs[0].device == protocol.DEVICE_TGAM_EEG
+    assert specs[0].req_url == protocol.DEFAULT_TGAM_REQ_URL
+    assert specs[0].pub_url == protocol.DEFAULT_TGAM_PUB_URL
+    assert specs[1].id == "mock"
+    assert specs[1].device == protocol.DEVICE_SYNTHETIC_MOCK
+    assert specs[1].req_url == protocol.DEFAULT_MOCK_REQ_URL
+    assert specs[1].pub_url == protocol.DEFAULT_MOCK_PUB_URL
+}

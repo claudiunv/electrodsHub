@@ -1,0 +1,216 @@
+/// Thin FFI binding over libnng (nanomsg-next-gen).
+///
+/// NNG sockets are identified by a small `@repr(C)` handle (`uint32_t id`) and are
+/// thread-safe, so the `Socket` value may be copied and shared freely.
+///
+/// Only the subset used by the biomonitoring transport is bound: pub/sub, req/rep,
+/// listen/dial, socket options, message send and receive.
+namespace nng
+
+/// `nng_socket` is `struct nng_socket_s { uint32_t id; }`.
+@repr(C) @derive(Copy)
+pub struct Socket {
+    id: u32
+}
+
+/// `NNG_FLAG_ALLOC`: `nng_recv` allocates the receive buffer.
+pub const FLAG_ALLOC: i32 = 1
+/// `NNG_FLAG_NONBLOCK`: operation does not wait.
+pub const FLAG_NONBLOCK: i32 = 2
+
+/// Subset of NNG error codes we branch on.
+pub const ETIMEDOUT: i32 = 5
+pub const ECONNREFUSED: i32 = 6
+pub const ECLOSED: i32 = 7
+pub const EAGAIN: i32 = 8
+pub const EADDRINUSE: i32 = 10
+pub const ENOMEM: i32 = 2
+pub const EINVAL: i32 = 3
+
+shareable extern service Nng {
+    fn pub_open(mut s: Socket) -> i32 = "nng_pub0_open"
+    fn sub_open(mut s: Socket) -> i32 = "nng_sub0_open"
+    fn rep_open(mut s: Socket) -> i32 = "nng_rep0_open"
+    fn req_open(mut s: Socket) -> i32 = "nng_req0_open"
+    fn listen(move s: Socket, url: std.ffi.CStr, listener: Option<std.ffi.MutPtr<u8>>, flags: i32) -> i32 = "nng_listen"
+    fn dial(move s: Socket, url: std.ffi.CStr, dialer: Option<std.ffi.MutPtr<u8>>, flags: i32) -> i32 = "nng_dial"
+    fn socket_set_string(move s: Socket, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "nng_socket_set_string"
+    fn socket_set_int(move s: Socket, name: std.ffi.CStr, value: i32) -> i32 = "nng_socket_set_int"
+    fn socket_set_ms(move s: Socket, name: std.ffi.CStr, ms: i32) -> i32 = "nng_socket_set_ms"
+    fn sub_subscribe(move s: Socket, data: [u8]) -> i32 = "nng_sub0_socket_subscribe"
+    fn send(move s: Socket, data: [u8], flags: i32) -> i32 = "nng_send"
+    fn recvmsg(move s: Socket, mut msg: std.ffi.MutPtr<u8>, flags: i32) -> i32 = "nng_recvmsg"
+    fn msg_len(msg: std.ffi.Ptr<u8>) -> u64 = "nng_msg_len"
+    fn msg_body(msg: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "nng_msg_body"
+    fn msg_free(msg: std.ffi.MutPtr<u8>) = "nng_msg_free"
+    fn close(move s: Socket) -> i32 = "nng_close"
+    fn strerror(err: i32) -> std.ffi.CStr = "nng_strerror"
+}
+
+/// Human readable text for an NNG status code, e.g. `Timed out`.
+pub fn error_text(rc: i32) -> str needs { Nng } {
+    Nng.strerror(rc).to_str() ?? "unknown nng error"
+}
+
+pub fn open_pub() -> Result<Socket, i32> needs { Nng } {
+    let s: Socket = Socket { id: 0 }
+    let rc = Nng.pub_open(mut s)
+    if rc == 0 { .Ok(s) } else { .Err(rc) }
+}
+
+pub fn open_sub() -> Result<Socket, i32> needs { Nng } {
+    let s: Socket = Socket { id: 0 }
+    let rc = Nng.sub_open(mut s)
+    if rc == 0 { .Ok(s) } else { .Err(rc) }
+}
+
+pub fn open_rep() -> Result<Socket, i32> needs { Nng } {
+    let s: Socket = Socket { id: 0 }
+    let rc = Nng.rep_open(mut s)
+    if rc == 0 { .Ok(s) } else { .Err(rc) }
+}
+
+pub fn open_req() -> Result<Socket, i32> needs { Nng } {
+    let s: Socket = Socket { id: 0 }
+    let rc = Nng.req_open(mut s)
+    if rc == 0 { .Ok(s) } else { .Err(rc) }
+}
+
+/// Listen on `url` (e.g. `tcp://127.0.0.1:5555` or `ipc:///tmp/x`).
+pub fn listen(move s: Socket, url: str) -> i32 needs { Nng } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(url) ?? c""
+        Nng.listen(s, c, Option.None, 0)
+    }
+}
+
+/// Dial `url`. With `flags = FLAG_NONBLOCK` the dial is started in the background and
+/// the socket keeps reconnecting according to its reconnect options.
+pub fn dial(move s: Socket, url: str, flags: i32) -> i32 needs { Nng } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(url) ?? c""
+        Nng.dial(s, c, Option.None, flags)
+    }
+}
+
+/// Set a duration option in milliseconds (`recv-timeout`, `send-timeout`, `reconnect-time-min`, ...).
+pub fn set_ms(move s: Socket, name: str, ms: i32) -> i32 needs { Nng } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? c""
+        Nng.socket_set_ms(s, n, ms)
+    }
+}
+
+/// Set an integer option (`recv-buffer`, `send-buffer`, `sub:prefnew`, ...).
+pub fn set_int(move s: Socket, name: str, value: i32) -> i32 needs { Nng } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? c""
+        Nng.socket_set_int(s, n, value)
+    }
+}
+
+/// Set a string option (`socket-name`, ...).
+pub fn set_string(move s: Socket, name: str, value: str) -> i32 needs { Nng } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? c""
+        let v = std.ffi.CStr.from_str(value) ?? c""
+        Nng.socket_set_string(s, n, v)
+    }
+}
+
+/// Subscribe to every topic whose bytes start with `prefix` (empty = all topics).
+pub fn subscribe(move s: Socket, prefix: str) -> i32 needs { Nng } {
+    Nng.sub_subscribe(s, prefix)
+}
+
+/// Send UTF-8 text. NNG copies the bytes, so the message may be sent with flags 0.
+pub fn send_text(move s: Socket, text: str, flags: i32) -> i32 needs { Nng } {
+    Nng.send(s, text, flags)
+}
+
+/// Send raw bytes.
+pub fn send_bytes(move s: Socket, bytes: Vec<u8>, flags: i32) -> i32 needs { Nng } {
+    Nng.send(s, bytes, flags)
+}
+
+/// Receive one message. `flags` may include `FLAG_NONBLOCK`.
+///
+/// `nng_recvmsg` only writes the out pointer on success; Blood asserts that an out
+/// `MutPtr` is non-null after a foreign call, so we seed it with a non-null sentinel
+/// and ignore it unless `rc == 0`.
+pub fn recv(move s: Socket, flags: i32) -> Result<Vec<u8>, i32> needs { Nng, std.Unsafe } {
+    let msg: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(1)
+    let rc = Nng.recvmsg(s, mut msg, flags)
+    if rc != 0 {
+        return .Err(rc)
+    }
+    let p = std.ffi.Ptr.as_const(msg)
+    let len = Nng.msg_len(p)
+    let body = Nng.msg_body(p)
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(std.ffi.Ptr.read_at<u8>(body, i))
+    }
+    Nng.msg_free(msg)
+    .Ok(out)
+}
+
+/// Receive one message and decode it as UTF-8.
+pub fn recv_text(move s: Socket, flags: i32) -> Result<str, str> needs { Nng, std.Unsafe } {
+    let bytes = match recv(s, flags) {
+        .Ok(b) => b,
+        .Err(rc) => return .Err(error_text(rc)),
+    }
+    try {
+        .Ok(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("message is not valid UTF-8"),
+    }
+}
+
+/// Receive one message; `.Err` carries the raw NNG code (check against `EAGAIN`, `ETIMEDOUT`).
+pub fn recv_bytes(move s: Socket, flags: i32) -> Result<Vec<u8>, i32> needs { Nng, std.Unsafe } {
+    recv(s, flags)
+}
+
+pub fn close(move s: Socket) -> i32 needs { Nng } {
+    Nng.close(s)
+}
+
+/// One request/response round trip on a fresh req socket.
+///
+/// `send_timeout_ms` bounds waiting for a connection + sending, `recv_timeout_ms` bounds
+/// waiting for the reply. Failing to open/dial/send/receive returns a readable message.
+pub fn request(url: str, text: str, send_timeout_ms: i32, recv_timeout_ms: i32) -> Result<str, str> needs { Nng, std.Unsafe } {
+    let s = match open_req() {
+        .Ok(v) => v,
+        .Err(rc) => return .Err("cannot open req socket: ${error_text(rc)}"),
+    }
+    let _ = set_ms(s, "send-timeout", send_timeout_ms)
+    let _ = set_ms(s, "recv-timeout", recv_timeout_ms)
+    let _ = set_ms(s, "reconnect-time-min", 50)
+    let _ = set_ms(s, "reconnect-time-max", 250)
+    let rc = dial(s, url, 0)
+    if rc != 0 {
+        let _ = close(s)
+        return .Err("cannot dial $url: ${error_text(rc)}")
+    }
+    let rc2 = send_text(s, text, 0)
+    if rc2 != 0 {
+        let _ = close(s)
+        return .Err("cannot send request to $url: ${error_text(rc2)}")
+    }
+    let reply = match recv(s, 0) {
+        .Ok(b) => b,
+        .Err(rc3) => {
+            let _ = close(s)
+            return .Err("no reply from $url: ${error_text(rc3)}")
+        },
+    }
+    let _ = close(s)
+    try {
+        .Ok(reply.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("reply from $url is not valid UTF-8"),
+    }
+}

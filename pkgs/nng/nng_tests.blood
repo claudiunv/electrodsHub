@@ -1,0 +1,145 @@
+namespace nng
+
+priv fn open_pub_ok() -> Socket needs { Nng } {
+    match open_pub() {
+        .Ok(s) => s,
+        .Err(_) => Socket { id: 0 },
+    }
+}
+
+priv fn open_sub_ok() -> Socket needs { Nng } {
+    match open_sub() {
+        .Ok(s) => s,
+        .Err(_) => Socket { id: 0 },
+    }
+}
+
+priv fn open_rep_ok() -> Socket needs { Nng } {
+    match open_rep() {
+        .Ok(s) => s,
+        .Err(_) => Socket { id: 0 },
+    }
+}
+
+/// Receive with a short retry window; returns "" if nothing arrives.
+priv fn recv_within(s: Socket, attempts: u64) -> Result<str, i32> needs { Nng, std.Unsafe, std.sys.Clock } {
+    loop (i: u64 = 0) {
+        if i >= attempts {
+            break .Err(EAGAIN)
+        }
+        match recv(s, FLAG_NONBLOCK) {
+            .Ok(bytes) => break .Ok(bytes.into_str() ?? ""),
+            .Err(rc) => {
+                if rc == EAGAIN {
+                    std.time.sleep(std.time.millis(2))
+                    continue(i + 1)
+                }
+                break .Err(rc)
+            },
+        }
+    }
+}
+
+test "pub/sub over inproc delivers prefix matching messages" {
+    provide { Nng, std.Unsafe, std.sys.Clock.Live } {
+        let p = open_pub_ok()
+        assert p.id != 0
+        assert listen(p, "inproc://biomon-nng-test-pub-1") == 0
+        let s = open_sub_ok()
+        assert s.id != 0
+        assert subscribe(s, "biomon/tgam/") == 0
+        assert dial(s, "inproc://biomon-nng-test-pub-1", 0) == 0
+        // A short pause lets NNG wire the inproc pipe before publishing.
+        std.time.sleep(std.time.millis(20))
+        assert send_text(p, "biomon/other/attention {\"v\":1}", 0) == 0
+        assert send_text(p, "biomon/tgam/attention {\"v\":78}", 0) == 0
+        let got = recv_within(s, 100)
+        match got {
+            .Ok(t) => assert t == "biomon/tgam/attention {\"v\":78}",
+            .Err(_) => assert false,
+        }
+        let _ = close(s)
+        let _ = close(p)
+    }
+}
+
+test "subscribe to all receives any topic" {
+    provide { Nng, std.Unsafe, std.sys.Clock.Live } {
+        let p = open_pub_ok()
+        assert listen(p, "inproc://biomon-nng-test-pub-2") == 0
+        let s = open_sub_ok()
+        assert subscribe(s, "") == 0
+        assert dial(s, "inproc://biomon-nng-test-pub-2", 0) == 0
+        std.time.sleep(std.time.millis(20))
+        assert send_text(p, "biomon/mock/raw {\"v\":-3}", 0) == 0
+        let got = recv_within(s, 100)
+        match got {
+            .Ok(t) => assert t == "biomon/mock/raw {\"v\":-3}",
+            .Err(_) => assert false,
+        }
+        let _ = close(s)
+        let _ = close(p)
+    }
+}
+
+test "nonblocking receive returns EAGAIN when empty" {
+    provide { Nng, std.Unsafe, std.sys.Clock.Live } {
+        let s = open_sub_ok()
+        assert subscribe(s, "") == 0
+        let got = recv(s, FLAG_NONBLOCK)
+        match got {
+            .Ok(_) => assert false,
+            .Err(rc) => assert rc == EAGAIN,
+        }
+        let _ = close(s)
+    }
+}
+
+test "req/rep round trip over inproc" {
+    provide { Nng, std.Unsafe, std.tasks.PoolTasks } {
+        let rep_s = open_rep_ok()
+        assert rep_s.id != 0
+        assert listen(rep_s, "inproc://biomon-nng-test-rep-1") == 0
+        scope {
+            let server = fork {
+                let got = recv(rep_s, 0)
+                let text = match got {
+                    .Ok(b) => b.into_str() ?? "",
+                    .Err(_) => "",
+                }
+                let _ = send_text(rep_s, "echo:$text", 0)
+                text.len()
+            }
+            let reply = request("inproc://biomon-nng-test-rep-1", "ping", 500, 1000)
+            let served = std.tasks.Task.join_ok(server)
+            assert served == 4
+            match reply {
+                .Ok(t) => assert t == "echo:ping",
+                .Err(_) => assert false,
+            }
+        }
+        let _ = close(rep_s)
+    }
+}
+
+test "request to a dead endpoint fails without hanging" {
+    provide { Nng, std.Unsafe, std.sys.Clock.Live } {
+        let reply = request("ipc:///tmp/biomon-nng-test-nothing-$$.ipc", "ping", 100, 100)
+        match reply {
+            .Ok(_) => assert false,
+            .Err(msg) => assert !msg.is_empty(),
+        }
+    }
+}
+
+test "socket options and error text" {
+    provide { Nng } {
+        let p = open_pub_ok()
+        assert set_ms(p, "send-timeout", 100) == 0
+        assert set_int(p, "recv-buffer", 64) == 0
+        assert set_string(p, "socket-name", "biomon-nng-test") == 0
+        let msg = error_text(ETIMEDOUT)
+        assert !msg.is_empty()
+        let _ = close(p)
+    }
+}

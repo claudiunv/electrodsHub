@@ -1,0 +1,70 @@
+namespace biomon.tgam
+
+test "parse_args defaults match the RF-USB dongle" {
+    let args: Vec<str> = []
+    match parse_args(args) {
+        .Ok(a) => {
+            assert a.id == "tgam"
+            assert a.port == "/dev/ttyUSB0"
+            assert a.port == protocol.DEFAULT_SERIAL_PORT
+            assert a.baud == 115200
+            assert a.baud == protocol.DEFAULT_BAUD
+            assert a.rf_mode == protocol.RF_AUTO
+            assert a.req_url == protocol.DEFAULT_TGAM_REQ_URL
+            assert a.pub_url == protocol.DEFAULT_TGAM_PUB_URL
+            assert !a.help
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args custom values" {
+    let args: Vec<str> = ["--id", "headset2", "--port", "/dev/ttyUSB0", "--baud", "57600", "--rf", "off", "--req", "tcp://127.0.0.1:7002", "--pub", "tcp://127.0.0.1:7003"]
+    match parse_args(args) {
+        .Ok(a) => {
+            assert a.id == "headset2"
+            assert a.port == "/dev/ttyUSB0"
+            assert a.baud == 57600
+            assert a.rf_mode == protocol.RF_OFF
+            assert a.req_url == "tcp://127.0.0.1:7002"
+            assert a.pub_url == "tcp://127.0.0.1:7003"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args accepts every rf mode" {
+    for mode in ["auto", "on", "off"] {
+        let args: Vec<str> = ["--rf", mode.clone()]
+        match parse_args(args) {
+            .Ok(a) => assert a.rf_mode == mode,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "parse_args rejects bad rf mode" {
+    let args: Vec<str> = ["--rf", "maybe"]
+    match parse_args(args) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("--rf"),
+    }
+}
+
+test "parse_args rejects bad baud and unknown option" {
+    let bad_baud: Vec<str> = ["--baud", "fast"]
+    match parse_args(bad_baud) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("--baud"),
+    }
+    let bad_opt: Vec<str> = ["--nope"]
+    match parse_args(bad_opt) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("unknown argument"),
+    }
+    let missing: Vec<str> = ["--port"]
+    match parse_args(missing) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("--port"),
+    }
+}

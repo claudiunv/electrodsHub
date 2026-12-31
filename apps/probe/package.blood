@@ -1,0 +1,10 @@
+Package {
+    name: "biomon-probe"
+    version: "0.1.0"
+    entry: "biomon.probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "nng", allow_ffi: true }
+        Dep { name: "protocol" }
+    ]
+}

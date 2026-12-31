@@ -1,0 +1,10 @@
+.blood/
+build/
+dist/
+*.o
+*.a
+*.so
+*.exe
+*.log
+__pycache__/
+*.pyc

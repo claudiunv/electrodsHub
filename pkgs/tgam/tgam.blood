@@ -1,0 +1,327 @@
+/// Decoder for the NeuroSky ThinkGear ASIC Module (TGAM1) byte stream used by the
+/// MindWave / MindWave Mobile headsets, including the RF-USB dongle status rows.
+///
+/// Frame format (dongle USB-UART: 115200 8N1; direct Bluetooth SPP: 57600 8N1):
+///
+/// ```
+/// 0xAA 0xAA <plength> <payload ...> <checksum>
+/// ```
+///
+/// `plength` is the payload length (1..169), `checksum = ~(sum of payload bytes) & 0xFF`.
+/// The payload is a sequence of data rows (ThinkGear DataRow format):
+///
+/// | code | meaning | length |
+/// |------|---------|--------|
+/// | 0x02 | poor signal quality, 0..200 (200 = no skin contact) | 2 |
+/// | 0x04 | attention eSense, 0..100 | 2 |
+/// | 0x05 | meditation eSense, 0..100 | 2 |
+/// | 0x16 | blink strength, 0..255 | 2 |
+/// | 0x80 | raw wave value, signed 16-bit big-endian | 3 |
+/// | 0x83 | EEG power bands, 8 x 24-bit big-endian | 25 |
+/// | 0xD0 | RF dongle: headset connected, 2-byte headset id | 4 |
+/// | 0xD1 | RF dongle: headset not found (2-byte id, or 0 bytes for auto-connect) | 2 or 4 |
+/// | 0xD2 | RF dongle: headset disconnected, 2-byte headset id | 4 |
+/// | 0xD3 | RF dongle: request denied | 2 |
+/// | 0xD4 | RF dongle: standby/scan mode: 0x00 standby, 0x01 searching | 3 |
+///
+/// Rows with `code >= 0x80` carry a VLENGTH byte after the code; unknown rows are skipped
+/// using that length (per the ThinkGear protocol). `0x55` bytes before a code raise the
+/// extended code level.
+///
+/// RF dongle command bytes (sent to the dongle, no sync/checksum):
+/// `0xC0 <id hi> <id lo>` connect to one headset, `0xC1` disconnect,
+/// `0xC2` auto-connect (search any headset for 10 seconds).
+namespace tgam
+
+pub const SYNC_BYTE: u8 = 0xAA
+pub const MAX_PAYLOAD: u64 = 169
+pub const CODE_EXCODE: u8 = 0x55
+
+pub const CODE_POOR_SIGNAL: u8 = 0x02
+pub const CODE_ATTENTION: u8 = 0x04
+pub const CODE_MEDITATION: u8 = 0x05
+pub const CODE_BLINK: u8 = 0x16
+pub const CODE_RAW: u8 = 0x80
+pub const CODE_EEG_POWER: u8 = 0x83
+
+/// RF-USB dongle status rows.
+pub const CODE_HEADSET_CONNECTED: u8 = 0xD0
+pub const CODE_HEADSET_NOT_FOUND: u8 = 0xD1
+pub const CODE_HEADSET_DISCONNECTED: u8 = 0xD2
+pub const CODE_REQUEST_DENIED: u8 = 0xD3
+pub const CODE_DONGLE_MODE: u8 = 0xD4
+
+/// RF-USB dongle command bytes.
+pub const CMD_CONNECT: u8 = 0xC0
+pub const CMD_DISCONNECT: u8 = 0xC1
+pub const CMD_AUTO_CONNECT: u8 = 0xC2
+
+/// MindWave reports 200 on the poor-signal row when the headset does not make skin contact.
+pub const NO_SKIN_CONTACT: u8 = 200
+
+/// One decoded data row.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    PoorSignal { value: u8 }
+    Attention { value: u8 }
+    Meditation { value: u8 }
+    Blink { strength: u8 }
+    Raw { value: i16 }
+    EegPower {
+        delta: u32
+        theta: u32
+        alpha_low: u32
+        alpha_high: u32
+        beta_low: u32
+        beta_high: u32
+        gamma_low: u32
+        gamma_high: u32
+    }
+    /// RF dongle connected to a headset with this 2-byte global headset id.
+    HeadsetConnected { id: u16 }
+    /// RF dongle could not find a headset within 10 seconds (`id` is `.None` for auto-connect).
+    HeadsetNotFound { id: Option<u16> }
+    /// RF dongle lost the connection to the headset.
+    HeadsetDisconnected { id: u16 }
+    /// RF dongle denied the last command request.
+    RequestDenied
+    /// RF dongle heartbeat: `false` = standby, `true` = searching for a headset.
+    DongleMode { scanning: bool }
+}
+
+/// Frame position of the byte-at-a-time state machine.
+@derive(Copy)
+pub enum Phase {
+    Sync { count: u8 }
+    Length
+    Payload
+    Checksum
+}
+
+/// Streaming decoder: feed bytes in arbitrary chunks, get complete data rows out.
+pub struct Decoder {
+    phase: Phase
+    payload: Vec<u8>
+    expected: u64
+    sum: u8
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        phase: Phase.Sync { count: 0 }
+        payload: Vec.new()
+        expected: 0
+        sum: 0
+    }
+}
+
+/// Drop any partially received frame and start waiting for a sync pair.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.phase = .Sync { count: 0 }
+    d.payload.clear()
+    d.expected = 0
+    d.sum = 0
+}
+
+/// Feed bytes and collect every event completed by them. Incomplete frames stay buffered
+/// in the decoder until the remaining bytes arrive.
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) -> Vec<Event> {
+    let events = Vec.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let phase = d.phase
+        match phase {
+            .Sync { count } => {
+                if b == SYNC_BYTE {
+                    if count == 1 {
+                        d.phase = .Length
+                        d.expected = 0
+                        d.payload.clear()
+                        d.sum = 0
+                    } else {
+                        d.phase = .Sync { count: 1 }
+                    }
+                } else {
+                    d.phase = .Sync { count: 0 }
+                }
+            }
+            .Length => {
+                if b > 0 && b.to_u64() <= MAX_PAYLOAD {
+                    d.expected = b.to_u64()
+                    d.payload.clear()
+                    d.sum = 0
+                    d.phase = .Payload
+                } else if b == SYNC_BYTE {
+                    d.phase = .Sync { count: 1 }
+                } else {
+                    d.phase = .Sync { count: 0 }
+                }
+            }
+            .Payload => {
+                d.payload.push(b)
+                d.sum = d.sum.wrapping_add(b)
+                if d.payload.len() == d.expected {
+                    d.phase = .Checksum
+                }
+            }
+            .Checksum => {
+                let want: u8 = ~d.sum
+                if b == want {
+                    decode_payload(d.payload.view_of(), mut events)
+                }
+                d.payload.clear()
+                d.expected = 0
+                d.sum = 0
+                d.phase = .Sync { count: 0 }
+            }
+        }
+    }
+    events
+}
+
+/// Decode one verified payload into events following the ThinkGear DataRow rules:
+/// leading `0x55` bytes give the extended code level, codes below `0x80` carry one value
+/// byte, codes `>= 0x80` carry a VLENGTH byte followed by that many value bytes.
+pub fn decode_payload(payload: [u8], mut events: Vec<Event>) {
+    let n = payload.len()
+    let i: u64 = 0
+    while i < n {
+        let extended: u64 = 0
+        while i < n && payload[i] == CODE_EXCODE {
+            extended += 1
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let code = payload[i]
+        i += 1
+        if code < 0x80 {
+            // Single-byte value: CODE VALUE
+            if i >= n {
+                break
+            }
+            let value = payload[i]
+            i += 1
+            if extended == 0 {
+                if code == CODE_POOR_SIGNAL {
+                    events.push(.PoorSignal { value: value })
+                } else if code == CODE_ATTENTION {
+                    events.push(.Attention { value: value })
+                } else if code == CODE_MEDITATION {
+                    events.push(.Meditation { value: value })
+                } else if code == CODE_BLINK {
+                    events.push(.Blink { strength: value })
+                }
+            }
+        } else {
+            // Multi-byte value: CODE VLENGTH VALUE...
+            if i >= n {
+                break
+            }
+            let vlen = payload[i].to_u64()
+            i += 1
+            if i + vlen > n {
+                break
+            }
+            if extended == 0 {
+                if code == CODE_RAW {
+                    if vlen >= 2 {
+                        events.push(.Raw { value: u16_at(payload, i).to_i16() })
+                    }
+                } else if code == CODE_EEG_POWER {
+                    if vlen >= 24 {
+                        events.push(.EegPower {
+                            delta: band(payload, i)
+                            theta: band(payload, i + 3)
+                            alpha_low: band(payload, i + 6)
+                            alpha_high: band(payload, i + 9)
+                            beta_low: band(payload, i + 12)
+                            beta_high: band(payload, i + 15)
+                            gamma_low: band(payload, i + 18)
+                            gamma_high: band(payload, i + 21)
+                        })
+                    }
+                } else if code == CODE_HEADSET_CONNECTED {
+                    if vlen >= 2 {
+                        events.push(.HeadsetConnected { id: u16_at(payload, i) })
+                    }
+                } else if code == CODE_HEADSET_NOT_FOUND {
+                    if vlen >= 2 {
+                        events.push(.HeadsetNotFound { id: .Some(u16_at(payload, i)) })
+                    } else {
+                        events.push(.HeadsetNotFound { id: .None })
+                    }
+                } else if code == CODE_HEADSET_DISCONNECTED {
+                    if vlen >= 2 {
+                        events.push(.HeadsetDisconnected { id: u16_at(payload, i) })
+                    }
+                } else if code == CODE_REQUEST_DENIED {
+                    events.push(.RequestDenied)
+                } else if code == CODE_DONGLE_MODE {
+                    if vlen >= 1 {
+                        events.push(.DongleMode { scanning: payload[i] != 0 })
+                    }
+                }
+                // Unknown codes are skipped using VLENGTH so later rows still decode.
+            }
+            i += vlen
+        }
+    }
+}
+
+/// Two big-endian bytes as u16.
+pub fn u16_at(payload: [u8], at: u64) -> u16 {
+    let hi: u16 = payload[at].to_u16()
+    let lo: u16 = payload[at + 1].to_u16()
+    (hi << 8) | lo
+}
+
+/// One 24-bit big-endian EEG power value.
+pub fn band(payload: [u8], at: u64) -> u32 {
+    let b0: u32 = payload[at].to_u32()
+    let b1: u32 = payload[at + 1].to_u32()
+    let b2: u32 = payload[at + 2].to_u32()
+    (b0 << 16) | (b1 << 8) | b2
+}
+
+/// Wrap a payload into a TGAM frame (sync, length, payload, checksum).
+pub fn make_packet(payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(payload.len() + 4)
+    out.push(SYNC_BYTE)
+    out.push(SYNC_BYTE)
+    out.push(payload.len().to_u8())
+    let sum: u8 = 0
+    for b in payload {
+        out.push(b)
+        sum = sum.wrapping_add(b)
+    }
+    out.push(~sum)
+    out
+}
+
+/// RF dongle "Connect" command for a specific 2-byte global headset id.
+pub fn dongle_connect(headset_id: u16) -> Vec<u8> {
+    [CMD_CONNECT, (headset_id >> 8).to_u8(), (headset_id & 0xFF).to_u8()]
+}
+
+/// RF dongle "Auto-connect" command: search for any headset for 10 seconds.
+pub fn dongle_auto_connect() -> Vec<u8> {
+    [CMD_AUTO_CONNECT]
+}
+
+/// RF dongle "Disconnect" command.
+pub fn dongle_disconnect() -> Vec<u8> {
+    [CMD_DISCONNECT]
+}
+
+/// Build a TGAM frame carrying dongle status rows, e.g. a simulated RF dongle in tests.
+pub fn dongle_status_packet(code: u8, data: [u8]) -> Vec<u8> {
+    let payload = Vec.with_capacity<u8>(data.len() + 2)
+    payload.push(code)
+    payload.push(data.len().to_u8())
+    for b in data {
+        payload.push(b)
+    }
+    make_packet(payload)
+}

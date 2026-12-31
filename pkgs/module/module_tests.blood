@@ -1,0 +1,315 @@
+namespace module
+
+priv fn empty_runtime() -> Runtime {
+    Runtime {
+        cfg: Config { id: "" }
+        ctrl: nng.Socket { id: 0 }
+        data: nng.Socket { id: 0 }
+        state: ""
+        skin_contact: false
+        poor_signal: 0
+        port: ""
+        headset_id: ""
+        message: ""
+        decoder: tgam.Decoder.new()
+        fd_raw: NO_FD
+        rf_sent: false
+        dongle_seen: false
+        pending_headset_id: 0
+        auto_deadline_ns: 0
+    }
+}
+
+priv fn open_runtime(req_url: str, pub_url: str) -> Runtime needs { nng.Nng } {
+    match Runtime.open(Config { id: "modtest", req_url: req_url.clone(), pub_url: pub_url.clone() }) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            empty_runtime()
+        },
+    }
+}
+
+priv fn open_req_to(url: str) -> nng.Socket needs { nng.Nng } {
+    let s = match nng.open_req() {
+        .Ok(s) => s,
+        .Err(rc) => {
+            dbg(rc)
+            assert false
+            nng.Socket { id: 0 }
+        },
+    }
+    let rc = nng.dial(s, url, 0)
+    assert rc == 0
+    s
+}
+
+priv fn recv_text_retry(sock: nng.Socket, attempts: u64) -> str needs { nng.Nng, std.Unsafe, std.sys.Clock } {
+    loop (i: u64 = 0) {
+        if i >= attempts {
+            break ""
+        }
+        match nng.recv(sock, nng.FLAG_NONBLOCK) {
+            .Ok(b) => break b.into_str() ?? "",
+            .Err(_) => {
+                std.time.sleep(std.time.millis(2))
+                continue(i + 1)
+            },
+        }
+    }
+}
+
+priv fn exchange(mut rt: Runtime, req: nng.Socket, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, nng.Nng, std.sys.Clock, std.Unsafe } {
+    let _ = nng.send_text(req, text, 0)
+    loop (i: u64 = 0) {
+        if i >= 300 {
+            break ""
+        }
+        let _ = rt.drain_control()
+        match nng.recv(req, nng.FLAG_NONBLOCK) {
+            .Ok(b) => break b.into_str() ?? "",
+            .Err(_) => {
+                std.time.sleep(std.time.millis(2))
+                continue(i + 1)
+            },
+        }
+    }
+}
+
+priv fn decode_reply(text: str) -> protocol.ModuleReply {
+    try {
+        std.json.decode<protocol.ModuleReply>(text)?
+    } catch {
+        std.json.Bad { .. } => protocol.ModuleReply { ok: false }
+    }
+}
+
+test "hello returns module info and disconnected status" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-1", "inproc://biomon-mod-pub-1")
+        let req = open_req_to("inproc://biomon-mod-ctl-1")
+        std.time.sleep(std.time.millis(20))
+        let reply = decode_reply(exchange(mut rt, req, "{\"cmd\":\"hello\"}"))
+        assert reply.ok
+        assert reply.module == "modtest"
+        assert reply.device == "tgam_eeg"
+        assert reply.state == protocol.STATE_DISCONNECTED
+        assert !reply.skin_contact
+        assert reply.signals.contains("attention")
+        let _ = nng.close(req)
+        rt.close()
+    }
+}
+
+test "status command returns current state" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-2", "inproc://biomon-mod-pub-2")
+        let req = open_req_to("inproc://biomon-mod-ctl-2")
+        std.time.sleep(std.time.millis(20))
+        let reply = decode_reply(exchange(mut rt, req, "{\"cmd\":\"module.status\"}"))
+        assert reply.ok
+        assert reply.state == protocol.STATE_DISCONNECTED
+        assert reply.port == protocol.DEFAULT_SERIAL_PORT
+        let _ = nng.close(req)
+        rt.close()
+    }
+}
+
+test "connect with a missing device reports an error state" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-3", "inproc://biomon-mod-pub-3")
+        let req = open_req_to("inproc://biomon-mod-ctl-3")
+        std.time.sleep(std.time.millis(20))
+        let reply = decode_reply(exchange(mut rt, req, "{\"cmd\":\"module.connect\",\"port\":\"/dev/biomon-missing-port\"}"))
+        assert !reply.ok
+        assert reply.state == protocol.STATE_ERROR
+        assert !reply.error.is_empty()
+        assert reply.error.contains("stty")
+        let _ = nng.close(req)
+        rt.close()
+    }
+}
+
+test "invalid request gets an error reply" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-4", "inproc://biomon-mod-pub-4")
+        let req = open_req_to("inproc://biomon-mod-ctl-4")
+        std.time.sleep(std.time.millis(20))
+        let reply_text = exchange(mut rt, req, "not json")
+        assert reply_text.contains("\"ok\":false")
+        let reply_text2 = exchange(mut rt, req, "{\"cmd\":\"nope\"}")
+        assert reply_text2.contains("unknown command")
+        let _ = nng.close(req)
+        rt.close()
+    }
+}
+
+test "publish_events emits signal and status messages" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-5", "inproc://biomon-mod-pub-5")
+        let sub = match nng.open_sub() {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                nng.Socket { id: 0 }
+            },
+        }
+        assert nng.subscribe(sub, "biomon/modtest/") == 0
+        assert nng.dial(sub, "inproc://biomon-mod-pub-5", 0) == 0
+        std.time.sleep(std.time.millis(20))
+
+        let events: Vec<tgam.Event> = [
+            tgam.Event.PoorSignal { value: 200 }
+            tgam.Event.Attention { value: 55 }
+            tgam.Event.Meditation { value: 66 }
+            tgam.Event.Blink { strength: 120 }
+            tgam.Event.Raw { value: -7 }
+        ]
+        rt.publish_events(events)
+        assert rt.state == protocol.STATE_NO_CONTACT
+        assert !rt.skin_contact
+        assert rt.poor_signal == 200
+
+        let seen = Vec.new()
+        for _ in 0..6 {
+            let msg = recv_text_retry(sub, 200)
+            if !msg.is_empty() {
+                seen.push(msg)
+            }
+        }
+        // One status message (poor signal changed) plus one per event.
+        assert seen.len() == 6
+        let joined = std.text.join(seen, "\n")
+        assert joined.contains("biomon/modtest/status {\"module\":\"modtest\"")
+        assert joined.contains("\"state\":\"no_contact\"")
+        assert joined.contains("biomon/modtest/attention {\"v\":55,")
+        assert joined.contains("biomon/modtest/meditation {\"v\":66,")
+        assert joined.contains("biomon/modtest/blink {\"v\":120,")
+        assert joined.contains("biomon/modtest/raw {\"v\":-7,")
+        assert joined.contains("biomon/modtest/poor_signal {\"v\":200,")
+
+        // A good poor-signal flips back to connected and publishes status.
+        let events2: Vec<tgam.Event> = [tgam.Event.PoorSignal { value: 0 }]
+        rt.publish_events(events2)
+        assert rt.state == protocol.STATE_CONNECTED
+        assert rt.skin_contact
+        let msg2 = recv_text_retry(sub, 200)
+        let msg3 = recv_text_retry(sub, 200)
+        let joined2 = "$msg2\n$msg3"
+        assert joined2.contains("biomon/modtest/status ")
+        assert joined2.contains("\"state\":\"connected\"")
+        assert joined2.contains("biomon/modtest/poor_signal {\"v\":0,")
+
+        let _ = nng.close(sub)
+        rt.close()
+    }
+}
+
+test "publish_events sends combined eeg bands and per-band signals" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-6", "inproc://biomon-mod-pub-6")
+        let sub = match nng.open_sub() {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                nng.Socket { id: 0 }
+            },
+        }
+        assert nng.subscribe(sub, "biomon/modtest/") == 0
+        assert nng.dial(sub, "inproc://biomon-mod-pub-6", 0) == 0
+        std.time.sleep(std.time.millis(20))
+
+        let events: Vec<tgam.Event> = [tgam.Event.EegPower {
+            delta: 100
+            theta: 200
+            alpha_low: 300
+            alpha_high: 400
+            beta_low: 500
+            beta_high: 600
+            gamma_low: 700
+            gamma_high: 800
+        }]
+        rt.publish_events(events)
+        let seen = Vec.new()
+        // combined eeg + 8 band aliases
+        for _ in 0..9 {
+            let msg = recv_text_retry(sub, 200)
+            if !msg.is_empty() {
+                seen.push(msg)
+            }
+        }
+        assert seen.len() == 9
+        let joined = std.text.join(seen, "\n")
+        assert joined.contains("biomon/modtest/eeg {\"module\":\"modtest\"")
+        assert joined.contains("\"delta\":100")
+        assert joined.contains("\"gamma_high\":800")
+        assert joined.contains("biomon/modtest/alpha_high {\"v\":400,")
+        assert joined.contains("biomon/modtest/beta_low {\"v\":500,")
+        let _ = nng.close(sub)
+        rt.close()
+    }
+}
+
+test "dongle headset connected row updates status and headset id" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-7", "inproc://biomon-mod-pub-7")
+        let sub = match nng.open_sub() {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                nng.Socket { id: 0 }
+            },
+        }
+        assert nng.subscribe(sub, "biomon/modtest/") == 0
+        assert nng.dial(sub, "inproc://biomon-mod-pub-7", 0) == 0
+        std.time.sleep(std.time.millis(20))
+
+        rt.publish_events([tgam.Event.HeadsetConnected { id: 0x0505 }])
+        assert rt.state == protocol.STATE_CONNECTED
+        assert rt.headset_id == "0x0505"
+        assert rt.skin_contact
+        let msg = recv_text_retry(sub, 200)
+        assert msg.starts_with("biomon/modtest/status ")
+        assert msg.contains("\"headset_id\":\"0x0505\"")
+        assert msg.contains("\"state\":\"connected\"")
+
+        rt.publish_events([tgam.Event.HeadsetDisconnected { id: 0x0505 }])
+        assert rt.state == protocol.STATE_DISCONNECTED
+        assert !rt.skin_contact
+        let msg2 = recv_text_retry(sub, 200)
+        assert msg2.contains("headset disconnected")
+
+        let _ = nng.close(sub)
+        rt.close()
+    }
+}
+
+test "dongle not found and request denied move to error" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-8", "inproc://biomon-mod-pub-8")
+        rt.publish_events([tgam.Event.HeadsetNotFound { id: .None }])
+        assert rt.state == protocol.STATE_ERROR
+        assert rt.message == "headset not found"
+        rt.publish_events([tgam.Event.HeadsetNotFound { id: .Some(0x0001) }])
+        assert rt.state == protocol.STATE_ERROR
+        assert rt.headset_id == "0x0001"
+        assert rt.message.contains("headset not found: 0x0001")
+        rt.publish_events([tgam.Event.RequestDenied])
+        assert rt.state == protocol.STATE_ERROR
+        assert rt.message.contains("denied")
+        rt.close()
+    }
+}
+
+test "dongle already scanning does not trigger duplicate rf connect" {
+    provide { nng.Nng, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let rt = open_runtime("inproc://biomon-mod-ctl-9", "inproc://biomon-mod-pub-9")
+        rt.publish_events([tgam.Event.DongleMode { scanning: true }])
+        assert rt.dongle_seen
+        assert !rt.rf_sent
+        assert rt.state == protocol.STATE_SEARCHING
+        assert rt.message == "searching for headset"
+        rt.close()
+    }
+}

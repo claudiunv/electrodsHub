@@ -1,0 +1,179 @@
+/// biomon-tgam: TGAM1 serial EEG module for biomon-server.
+///
+/// Interoperates with TGAM1-based EEG headsets over an RF-USB dongle (`/dev/ttyUSB0`,
+/// 115200 8N1, RF handshake) or over direct serial / Bluetooth SPP (`/dev/rfcomm0`,
+/// 57600 8N1, `--rf off`), such as NeuroSky(R) MindWave(TM) and MindWave Mobile(TM)
+/// devices. Decodes the TGAM1 stream and publishes attention, meditation, the eight EEG
+/// power bands, blink, raw samples, poor signal and connection / skin-contact status.
+/// Clients control it with `module.connect` (optional `port` and `headset_id`) and
+/// `module.disconnect`.
+namespace biomon.tgam
+
+struct Args {
+    id: str
+    port: str
+    baud: u32
+    rf_mode: str
+    req_url: str
+    pub_url: str
+    help: bool
+}
+
+pub fn usage() -> str {
+    """
+    usage: biomon-tgam [options]
+
+    TGAM1 serial EEG module for biomon-server (compatible with NeuroSky(R)
+    MindWave(TM) RF-USB dongle and Bluetooth SPP headsets).
+
+    Options:
+      --id <name>      module id advertised to clients (default: tgam)
+      --port <path>    serial port of the RF-USB dongle or headset
+                          (default: /dev/ttyUSB0 for the dongle)
+      --baud <n>       serial baud rate (default: 115200 for the RF-USB dongle;
+                          57600 for direct Bluetooth SPP headsets)
+      --rf <mode>      RF dongle handling:
+                          auto  detect the dongle (0xD4 rows) and send RF connect
+                                (0xC2) automatically; default
+                          on    always send RF commands (dongle)
+                          off   never send RF commands (direct serial headset)
+      --req <url>      control rep socket (default: tcp://127.0.0.1:5561)
+      --pub <url>      data pub socket (default: tcp://127.0.0.1:5560)
+      --help            show this help
+
+    RF dongle commands (sent to the dongle on the serial port):
+      0xC2              auto-connect: search for any headset (10 s)
+      0xC0 hi lo       connect to a specific headset id
+      0xC1              disconnect from the headset
+    Use module.connect with "headset_id":"0x0505" to request a specific headset,
+    or leave it empty to auto-connect.
+
+    Published topics on --pub (prefix biomon/<id>/):
+      attention, meditation, blink, raw, poor_signal   {"v": number, "ts_ms": ms}
+      eeg                                                all eight bands in one object
+      delta, theta, alpha_low, alpha_high,
+      beta_low, beta_high, gamma_low, gamma_high        {"v": number, "ts_ms": ms}
+      status                                              state / skin_contact / poor_signal /
+                                                          headset_id / port / message
+    States: disconnected, searching, connected, no_contact, error.
+    """
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Args, str> {
+    let id = "tgam"
+    let port = protocol.DEFAULT_SERIAL_PORT.clone()
+    let baud: u32 = protocol.DEFAULT_BAUD
+    let rf_mode = protocol.RF_AUTO.clone()
+    let req_url = protocol.DEFAULT_TGAM_REQ_URL.clone()
+    let pub_url = protocol.DEFAULT_TGAM_PUB_URL.clone()
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--id" {
+            if i + 1 >= args.len() {
+                return .Err("--id needs a value")
+            }
+            id = args[i + 1].clone()
+            i += 2
+        } else if a == "--port" {
+            if i + 1 >= args.len() {
+                return .Err("--port needs a path")
+            }
+            port = args[i + 1].clone()
+            i += 2
+        } else if a == "--baud" {
+            if i + 1 >= args.len() {
+                return .Err("--baud needs a number")
+            }
+            let parsed = try {
+                std.num.parse_u64(args[i + 1])?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid --baud value: ${args[i + 1]}"),
+                std.Overflow {} => return .Err("invalid --baud value: ${args[i + 1]}"),
+            }
+            baud = parsed.to_u32()
+            i += 2
+        } else if a == "--rf" {
+            if i + 1 >= args.len() {
+                return .Err("--rf needs auto, on or off")
+            }
+            let v = args[i + 1]
+            if v != protocol.RF_AUTO && v != protocol.RF_ON && v != protocol.RF_OFF {
+                return .Err("--rf must be auto, on or off (got: $v)")
+            }
+            rf_mode = v.clone()
+            i += 2
+        } else if a == "--req" {
+            if i + 1 >= args.len() {
+                return .Err("--req needs a URL")
+            }
+            req_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--pub" {
+            if i + 1 >= args.len() {
+                return .Err("--pub needs a URL")
+            }
+            pub_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--help" || a == "-h" {
+            help = true
+            i += 1
+        } else {
+            return .Err("unknown argument: $a (try --help)")
+        }
+    }
+    .Ok(Args { id: id, port: port, baud: baud, rf_mode: rf_mode, req_url: req_url, pub_url: pub_url, help: help })
+}
+
+/// Event loop: serve control requests and drain the serial port every half millisecond.
+pub fn run(mut rt: module.Runtime) needs { std.sys.Fs, std.sys.Process, std.os.Libc, nng.Nng, std.sys.Clock, std.Unsafe } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let _ = rt.publish_status()
+    while true {
+        let _ = rt.drain_control()
+        let _ = rt.poll_serial(mut buf)
+        std.time.sleep(std.time.nanos(500_000))
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.Unsafe, std.os.Libc, nng.Nng } {
+        let args = match parse_args(std.os.args()) {
+            .Ok(a) => a,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("biomon-tgam: $msg")
+                return
+            },
+        }
+        if args.help {
+            std.sys.Stdio.eprintln(usage())
+            return
+        }
+        let cfg = module.Config {
+            id: args.id.clone()
+            kind: "eeg"
+            device: protocol.DEVICE_TGAM_EEG
+            req_url: args.req_url.clone()
+            pub_url: args.pub_url.clone()
+            port: args.port.clone()
+            baud: args.baud
+            rf_mode: args.rf_mode.clone()
+            mock: false
+        }
+        let rt = match module.Runtime.open(cfg) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("biomon-tgam: $msg")
+                return
+            },
+        }
+        std.sys.Stdio.eprintln("biomon-tgam ${protocol.VERSION}")
+        std.sys.Stdio.eprintln("  module id: ${args.id}")
+        std.sys.Stdio.eprintln("  serial:    ${args.port} @ ${args.baud} baud (8N1)")
+        std.sys.Stdio.eprintln("  rf mode:   ${args.rf_mode}")
+        std.sys.Stdio.eprintln("  control:   ${args.req_url}")
+        std.sys.Stdio.eprintln("  data:      ${args.pub_url}")
+        run(mut rt)
+    }
+}

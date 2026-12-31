@@ -1,0 +1,8 @@
+Package {
+    name: "nng"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nng_*"]
+        common: Link { libs: ["nng"] }
+    }
+}

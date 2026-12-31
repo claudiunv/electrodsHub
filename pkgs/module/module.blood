@@ -1,0 +1,601 @@
+/// Runtime shared by every biometric module (MindWave, mock, future ECG/EMG modules).
+///
+/// A module is a small NNG server with two sockets:
+///
+/// * `ctrl` - `rep0`, listening on `cfg.req_url`; answers control requests (`hello`, `status`,
+///   `module.connect`, `module.disconnect`) with a JSON `protocol.ModuleReply`.
+/// * `data` - `pub0`, listening on `cfg.pub_url`; publishes `<topic> <json>` messages
+///   (`protocol.status_message`, `protocol.signal_message`, `protocol.eeg_message`).
+///
+/// Hardware modules multiplex the control socket with a non-blocking serial port; the mock
+/// module multiplexes it with the synthetic TGAM generator.
+///
+/// MindWave RF-USB dongle support
+/// --------------------------------
+/// The MindWave RF dongle is a USB serial device (`/dev/ttyUSB0`, 115200 8N1) that talks
+/// to the headset over RF. Rows `0xD0..0xD4` in the TGAM stream report dongle/headset
+/// state, and command bytes request RF actions:
+/// `0xC2` auto-connect (search any headset), `0xC0 hi lo` connect one headset id,
+/// `0xC1` disconnect.
+///
+/// `Config.rf_mode` picks the behaviour:
+/// * `"auto"` (default): wait briefly for dongle status rows (`0xD4` standby/scan) before
+///   sending `0xC2`/`0xC0`; if ordinary TGAM data arrives first, treat the port as a direct
+///   headset or an already-connected dongle and send no RF commands.
+/// * `"on"`: always send the RF connect command on connect and `0xC1` on disconnect.
+/// * `"off"`: direct ThinkGear serial / Bluetooth SPP headset (57600), never send RF commands.
+namespace module
+
+pub const NO_FD: i32 = -1
+
+/// Grace period for `rf_mode == "auto"` before assuming a direct (non-dongle) headset.
+pub const DONGLE_DETECT_NS: u64 = 2_000_000_000
+
+/// How the module was launched.
+pub struct Config {
+    pub id: str
+    pub kind: str = "eeg"
+    pub device: str = "tgam_eeg"
+    pub req_url: str = "tcp://127.0.0.1:5561"
+    pub pub_url: str = "tcp://127.0.0.1:5560"
+    pub port: str = "/dev/ttyUSB0"
+    pub baud: u32 = 115200
+    /// `"auto"`, `"on"` or `"off"` - see the module docs.
+    pub rf_mode: str = "auto"
+    /// True for the synthetic module: `connect` does not touch a serial port.
+    pub mock: bool = false
+}
+
+/// Live module state and its NNG sockets.
+pub struct Runtime {
+    pub cfg: Config
+    pub ctrl: nng.Socket
+    pub data: nng.Socket
+    pub state: str
+    pub skin_contact: bool
+    pub poor_signal: u8
+    pub port: str
+    pub headset_id: str
+    pub message: str
+    pub decoder: tgam.Decoder
+    pub fd_raw: i32
+    /// Whether an RF connect command was already sent in this session.
+    pub rf_sent: bool
+    /// Whether a dongle status row (`0xD0..0xD4`) was seen in this session.
+    pub dongle_seen: bool
+    /// Headset id requested by the last `module.connect` (0 = auto-connect to any).
+    pub pending_headset_id: u16
+    /// Monotonic time when `rf_mode == "auto"` stops waiting for dongle rows.
+    pub auto_deadline_ns: u64
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_u64() / 1_000_000
+}
+
+pub fn Runtime.open(move cfg: Config) -> Result<Runtime, str> needs { nng.Nng } {
+    let ctrl = match nng.open_rep() {
+        .Ok(s) => s,
+        .Err(rc) => return .Err("cannot open control rep socket: ${nng.error_text(rc)}"),
+    }
+    let rc = nng.listen(ctrl, cfg.req_url)
+    if rc != 0 {
+        let _ = nng.close(ctrl)
+        return .Err("cannot listen on ${cfg.req_url}: ${nng.error_text(rc)}")
+    }
+    let data = match nng.open_pub() {
+        .Ok(s) => s,
+        .Err(rc) => {
+            let _ = nng.close(ctrl)
+            return .Err("cannot open data pub socket: ${nng.error_text(rc)}")
+        },
+    }
+    let rc2 = nng.listen(data, cfg.pub_url)
+    if rc2 != 0 {
+        let _ = nng.close(data)
+        let _ = nng.close(ctrl)
+        return .Err("cannot listen on ${cfg.pub_url}: ${nng.error_text(rc2)}")
+    }
+    let _ = nng.set_int(data, "send-buffer", 4096)
+    let initial_port = cfg.port.clone()
+    .Ok(Runtime {
+        cfg: cfg
+        ctrl: ctrl
+        data: data
+        state: protocol.STATE_DISCONNECTED
+        skin_contact: false
+        poor_signal: 0
+        port: initial_port
+        headset_id: ""
+        message: ""
+        decoder: tgam.Decoder.new()
+        fd_raw: NO_FD
+        rf_sent: false
+        dongle_seen: false
+        pending_headset_id: 0
+        auto_deadline_ns: 0
+    })
+}
+
+/// Close the NNG sockets. The module's serial descriptor (if any) is closed by `disconnect`.
+pub fn Runtime.close(mut rt: Runtime) needs { std.sys.Fs, nng.Nng } {
+    close_raw(mut rt.fd_raw)
+    let _ = nng.close(rt.ctrl)
+    let _ = nng.close(rt.data)
+}
+
+/// Snapshot of the module status with a fresh timestamp.
+pub fn Runtime.status(rt: Runtime) -> protocol.ModuleStatus needs { std.sys.Clock } {
+    protocol.ModuleStatus {
+        module: rt.cfg.id.clone()
+        kind: rt.cfg.kind.clone()
+        device: rt.cfg.device.clone()
+        state: rt.state.clone()
+        skin_contact: rt.skin_contact
+        poor_signal: rt.poor_signal.to_u64()
+        port: rt.port.clone()
+        headset_id: rt.headset_id.clone()
+        message: rt.message.clone()
+        ts_ms: now_ms()
+    }
+}
+
+/// Control reply mirroring the module status.
+pub fn Runtime.reply(rt: Runtime, ok: bool, error: str) -> protocol.ModuleReply needs { std.sys.Clock } {
+    protocol.ModuleReply {
+        ok: ok
+        module: rt.cfg.id.clone()
+        kind: rt.cfg.kind.clone()
+        device: rt.cfg.device.clone()
+        state: rt.state.clone()
+        skin_contact: rt.skin_contact
+        poor_signal: rt.poor_signal.to_u64()
+        port: rt.port.clone()
+        headset_id: rt.headset_id.clone()
+        message: rt.message.clone()
+        error: error.clone()
+        signals: protocol.tgam_signals()
+        ts_ms: now_ms()
+    }
+}
+
+/// Publish `biomon/<id>/status` with the current status.
+pub fn Runtime.publish_status(rt: Runtime) -> i32 needs { nng.Nng, std.sys.Clock } {
+    let msg = protocol.status_message(rt.status())
+    nng.send_text(rt.data, msg, 0)
+}
+
+/// Publish one numeric signal on `biomon/<id>/<signal>`.
+pub fn Runtime.publish_signal(rt: Runtime, signal: str, value: i64, ts_ms: u64) -> i32 needs { nng.Nng } {
+    let msg = protocol.signal_message(rt.cfg.id, signal, value, ts_ms)
+    nng.send_text(rt.data, msg, 0)
+}
+
+/// Write the RF-USB dongle command bytes to the serial port. Returns 0 on success.
+pub fn Runtime.write_serial(rt: Runtime, bytes: [u8]) -> i32 needs { std.sys.Fs } {
+    if rt.fd_raw < 0 {
+        return -1
+    }
+    let fd = std.os.from_raw(rt.fd_raw)
+    let rc: i32 = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        0
+    } catch {
+        std.sys.IoError { .. } => -1,
+    }
+    let _ = std.os.into_raw(move fd)
+    rc
+}
+
+/// Ask the RF dongle to connect to the headset: auto-connect (`0xC2`) when no headset id
+/// was requested, otherwise connect to that exact id (`0xC0 hi lo`). Sent at most once per
+/// connect session.
+pub fn Runtime.send_rf_connect(mut rt: Runtime) needs { std.sys.Fs } {
+    if rt.rf_sent || rt.fd_raw < 0 || rt.cfg.mock {
+        return
+    }
+    rt.rf_sent = true
+    let auto = rt.pending_headset_id == 0
+    let pkt = if auto {
+        tgam.dongle_auto_connect()
+    } else {
+        tgam.dongle_connect(rt.pending_headset_id)
+    }
+    let rc = rt.write_serial(pkt.view_of())
+    if rc != 0 {
+        rt.state = protocol.STATE_ERROR
+        rt.message = "cannot send RF connect command to the dongle"
+        return
+    }
+    rt.state = protocol.STATE_SEARCHING
+    rt.skin_contact = false
+    rt.poor_signal = 0
+    if auto {
+        rt.message = "searching for headset"
+    } else {
+        rt.message = "searching for headset ${protocol.headset_id_text(rt.pending_headset_id)}"
+    }
+}
+
+/// Tell the RF dongle to disconnect from the headset (`0xC1`). Only done when we know the
+/// port is an RF dongle (`rf_mode == "on"` or a dongle status row was seen) so a direct
+/// ThinkGear headset never receives a command byte it does not understand.
+pub fn Runtime.send_rf_disconnect(rt: Runtime) needs { std.sys.Fs } {
+    if rt.fd_raw < 0 || rt.cfg.mock || rt.cfg.rf_mode == protocol.RF_OFF {
+        return
+    }
+    if rt.cfg.rf_mode != protocol.RF_ON && !rt.dongle_seen {
+        return
+    }
+    let pkt = tgam.dongle_disconnect()
+    let _ = rt.write_serial(pkt.view_of())
+}
+
+/// True when the event carries headset signal data (as opposed to dongle status rows).
+priv fn is_data_event(e: tgam.Event) -> bool {
+    match e {
+        .PoorSignal { .. } | .Attention { .. } | .Meditation { .. } | .Blink { .. } | .Raw { .. } | .EegPower { .. } => true,
+        _ => false,
+    }
+}
+
+/// In `auto` mode: regular TGAM data without any dongle handshake means either a direct
+/// serial headset or a dongle that was already connected. Switch from `searching` to
+/// `connected` and never send RF commands. Returns true when state changed.
+priv fn Runtime.note_data_event(mut rt: Runtime) -> bool {
+    if rt.state == protocol.STATE_SEARCHING && !rt.rf_sent && !rt.dongle_seen {
+        rt.state = protocol.STATE_CONNECTED
+        rt.skin_contact = true
+        rt.message = ""
+        rt.auto_deadline_ns = 0
+        return true
+    }
+    false
+}
+
+/// Publish decoded TGAM events as protocol messages, updating module status for skin
+/// contact and RF dongle/headset state.
+pub fn Runtime.publish_events(mut rt: Runtime, events: Vec<tgam.Event>) needs { nng.Nng, std.sys.Clock, std.sys.Fs } {
+    let ts = now_ms()
+    let status_dirty = false
+    let saw_standby = false
+    for e in events {
+        if is_data_event(e) {
+            if rt.note_data_event() {
+                status_dirty = true
+            }
+        }
+        match e {
+            .PoorSignal { value } => {
+                let contact = value < tgam.NO_SKIN_CONTACT
+                let next_state = if contact { protocol.STATE_CONNECTED } else { protocol.STATE_NO_CONTACT }
+                let changed = rt.poor_signal != value || rt.skin_contact != contact || rt.state != next_state
+                rt.poor_signal = value
+                rt.skin_contact = contact
+                rt.state = next_state
+                if changed {
+                    status_dirty = true
+                }
+                let _ = rt.publish_signal(protocol.SIG_POOR_SIGNAL, value.to_i64(), ts)
+            }
+            .Attention { value } => {
+                let _ = rt.publish_signal(protocol.SIG_ATTENTION, value.to_i64(), ts)
+            }
+            .Meditation { value } => {
+                let _ = rt.publish_signal(protocol.SIG_MEDITATION, value.to_i64(), ts)
+            }
+            .Blink { strength } => {
+                let _ = rt.publish_signal(protocol.SIG_BLINK, strength.to_i64(), ts)
+            }
+            .Raw { value } => {
+                let _ = rt.publish_signal(protocol.SIG_RAW, value.to_i64(), ts)
+            }
+            .EegPower { delta, theta, alpha_low, alpha_high, beta_low, beta_high, gamma_low, gamma_high } => {
+                let bands = protocol.EegBands {
+                    module: rt.cfg.id.clone()
+                    ts_ms: ts
+                    delta: delta
+                    theta: theta
+                    alpha_low: alpha_low
+                    alpha_high: alpha_high
+                    beta_low: beta_low
+                    beta_high: beta_high
+                    gamma_low: gamma_low
+                    gamma_high: gamma_high
+                }
+                let _ = nng.send_text(rt.data, protocol.eeg_message(bands), 0)
+                let _ = rt.publish_signal(protocol.SIG_DELTA, delta.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_THETA, theta.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_ALPHA_LOW, alpha_low.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_ALPHA_HIGH, alpha_high.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_BETA_LOW, beta_low.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_BETA_HIGH, beta_high.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_GAMMA_LOW, gamma_low.to_i64(), ts)
+                let _ = rt.publish_signal(protocol.SIG_GAMMA_HIGH, gamma_high.to_i64(), ts)
+            }
+            .HeadsetConnected { id } => {
+                rt.dongle_seen = true
+                rt.rf_sent = true
+                rt.auto_deadline_ns = 0
+                rt.headset_id = protocol.headset_id_text(id)
+                rt.state = protocol.STATE_CONNECTED
+                rt.skin_contact = true
+                rt.poor_signal = 0
+                rt.message = ""
+                status_dirty = true
+            }
+            .HeadsetNotFound { id } => {
+                rt.dongle_seen = true
+                rt.rf_sent = true
+                rt.auto_deadline_ns = 0
+                rt.state = protocol.STATE_ERROR
+                rt.skin_contact = false
+                rt.poor_signal = 0
+                match id {
+                    .Some(v) => {
+                        rt.headset_id = protocol.headset_id_text(v)
+                        rt.message = "headset not found: ${protocol.headset_id_text(v)}"
+                    },
+                    .None => {
+                        rt.headset_id = ""
+                        rt.message = "headset not found"
+                    },
+                }
+                status_dirty = true
+            }
+            .HeadsetDisconnected { id } => {
+                rt.dongle_seen = true
+                rt.auto_deadline_ns = 0
+                rt.headset_id = protocol.headset_id_text(id)
+                rt.state = protocol.STATE_DISCONNECTED
+                rt.skin_contact = false
+                rt.poor_signal = 0
+                rt.message = "headset disconnected"
+                status_dirty = true
+            }
+            .RequestDenied => {
+                rt.dongle_seen = true
+                rt.rf_sent = true
+                rt.auto_deadline_ns = 0
+                rt.state = protocol.STATE_ERROR
+                rt.skin_contact = false
+                rt.poor_signal = 0
+                rt.message = "dongle denied the request"
+                status_dirty = true
+            }
+            .DongleMode { scanning } => {
+                rt.dongle_seen = true
+                rt.auto_deadline_ns = 0
+                if !scanning {
+                    saw_standby = true
+                }
+                let streaming = rt.state == protocol.STATE_CONNECTED || rt.state == protocol.STATE_NO_CONTACT
+                // Standby heartbeats only mean "ready for a command" before any RF request was
+                // sent (auto mode); after a disconnect/error they must not overwrite the state.
+                if !streaming && (scanning || !rt.rf_sent) {
+                    let next_msg = if scanning {
+                        if rt.pending_headset_id == 0 {
+                            "searching for headset"
+                        } else {
+                            "searching for headset ${protocol.headset_id_text(rt.pending_headset_id)}"
+                        }
+                    } else {
+                        "dongle standby"
+                    }
+                    if rt.state != protocol.STATE_SEARCHING || rt.message != next_msg {
+                        rt.state = protocol.STATE_SEARCHING
+                        rt.message = next_msg
+                        status_dirty = true
+                    }
+                }
+            }
+        }
+    }
+    // Only send an RF connect command when the dongle reports standby (0xD4 0x01 0x00).
+    // Sending 0xC0/0xC2 while the dongle is already scanning (0xD4 0x01 0x01) causes the
+    // physical dongle firmware to reject the command with 0xD3 (RequestDenied).
+    if saw_standby && !rt.rf_sent && rt.cfg.rf_mode != protocol.RF_OFF {
+        rt.send_rf_connect()
+        status_dirty = true
+    }
+    if status_dirty {
+        let _ = rt.publish_status()
+    }
+}
+
+priv fn close_raw(mut raw: i32) needs { std.sys.Fs } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move f)
+        raw = NO_FD
+    }
+}
+
+/// Close the serial port and clear session values without publishing.
+pub fn Runtime.disconnect_session(mut rt: Runtime) needs { std.sys.Fs } {
+    close_raw(mut rt.fd_raw)
+    rt.decoder.reset()
+    rt.poor_signal = 0
+    rt.skin_contact = false
+    rt.headset_id = ""
+    rt.rf_sent = false
+    rt.dongle_seen = false
+    rt.auto_deadline_ns = 0
+}
+
+/// Disconnect the headset (sending the dongle disconnect command when it applies) and move
+/// to the `disconnected` state (publish with `publish_status`).
+pub fn Runtime.disconnect(mut rt: Runtime) needs { std.sys.Fs } {
+    rt.send_rf_disconnect()
+    rt.disconnect_session()
+    rt.state = protocol.STATE_DISCONNECTED
+    rt.message = ""
+}
+
+/// Configure and open `port` (or `requested_port` when non-empty) and start streaming.
+///
+/// For RF dongles `requested_headset_id` selects the headset: empty/`auto` uses the dongle
+/// auto-connect (`0xC2`), `0x0505`-style values connect to that headset (`0xC0 hi lo`).
+pub fn Runtime.connect(mut rt: Runtime, requested_port: str, requested_headset_id: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, nng.Nng, std.sys.Clock } {
+    rt.send_rf_disconnect()
+    rt.disconnect_session()
+    let port = if requested_port.is_empty() { rt.cfg.port.clone() } else { requested_port.clone() }
+    rt.port = port.clone()
+    if rt.cfg.mock {
+        rt.decoder.reset()
+        rt.poor_signal = 0
+        rt.skin_contact = true
+        rt.state = protocol.STATE_CONNECTED
+        rt.message = ""
+        let _ = rt.publish_status()
+        return .Ok(())
+    }
+    if port.is_empty() {
+        return rt.connect_failed("no serial port configured")
+    }
+    let pending = match protocol.parse_headset_id(requested_headset_id) {
+        .Ok(id) => id,
+        .Err(msg) => return rt.connect_failed(msg),
+    }
+    match serial.configure(port, rt.cfg.baud) {
+        .Ok(_) => {},
+        .Err(msg) => return rt.connect_failed(msg),
+    }
+    match serial.open_rw(port) {
+        .Ok(fd) => {
+            rt.fd_raw = std.os.into_raw(move fd)
+            rt.decoder.reset()
+            rt.poor_signal = 0
+            rt.skin_contact = false
+            rt.headset_id = ""
+            rt.pending_headset_id = pending
+            rt.rf_sent = false
+            rt.dongle_seen = false
+            rt.auto_deadline_ns = 0
+            rt.message = ""
+            if rt.cfg.rf_mode == protocol.RF_OFF {
+                rt.state = protocol.STATE_CONNECTED
+                rt.skin_contact = true
+            } else if rt.cfg.rf_mode == protocol.RF_ON {
+                rt.state = protocol.STATE_SEARCHING
+                rt.send_rf_connect()
+            } else {
+                rt.state = protocol.STATE_SEARCHING
+                rt.message = "looking for RF dongle"
+                rt.auto_deadline_ns = std.perf.now_ns() + DONGLE_DETECT_NS
+            }
+            let _ = rt.publish_status()
+            .Ok(())
+        },
+        .Err(msg) => rt.connect_failed(msg),
+    }
+}
+
+priv fn Runtime.connect_failed(mut rt: Runtime, message: str) -> Result<(), str> needs { nng.Nng, std.sys.Clock } {
+    rt.state = protocol.STATE_ERROR
+    rt.message = message.clone()
+    let _ = rt.publish_status()
+    .Err(message.clone())
+}
+
+/// Report a serial failure: close the port, move to `error`, publish status.
+pub fn Runtime.fail_serial(mut rt: Runtime, message: str) needs { std.sys.Fs, nng.Nng, std.sys.Clock } {
+    close_raw(mut rt.fd_raw)
+    rt.decoder.reset()
+    rt.poor_signal = 0
+    rt.skin_contact = false
+    rt.headset_id = ""
+    rt.rf_sent = false
+    rt.dongle_seen = false
+    rt.auto_deadline_ns = 0
+    rt.state = protocol.STATE_ERROR
+    rt.message = message.clone()
+    let _ = rt.publish_status()
+}
+
+/// In `auto` RF mode: after the grace period with no dongle rows and no data, assume the
+/// port is a direct serial headset.
+priv fn Runtime.tick(mut rt: Runtime) needs { nng.Nng, std.sys.Clock } {
+    if rt.state == protocol.STATE_SEARCHING && !rt.rf_sent && !rt.dongle_seen && rt.auto_deadline_ns > 0 && std.perf.now_ns() >= rt.auto_deadline_ns {
+        rt.auto_deadline_ns = 0
+        rt.state = protocol.STATE_CONNECTED
+        rt.skin_contact = true
+        rt.message = ""
+        let _ = rt.publish_status()
+    }
+}
+
+/// Read whatever the serial port has available, decode TGAM frames and publish them.
+/// Returns the number of bytes read. Non-blocking.
+pub fn Runtime.poll_serial(mut rt: Runtime, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs, nng.Nng, std.sys.Clock } {
+    if rt.fd_raw < 0 {
+        return 0
+    }
+    rt.tick()
+    let fd = std.os.from_raw(rt.fd_raw)
+    let n: u64 = try {
+        std.sys.Fs.read_some(fd, mut buf)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock {
+                0
+            } else {
+                rt.fail_serial("serial read error: ${kind}")
+                0
+            }
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    if n == 0 {
+        if buf.len() > 0 {
+            buf.clear()
+        }
+        return 0
+    }
+    let events = rt.decoder.feed(buf.view_of())
+    buf.clear()
+    rt.publish_events(events)
+    n
+}
+
+/// Handle one JSON control request and return the JSON reply.
+pub fn Runtime.handle_request(mut rt: Runtime, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, nng.Nng, std.sys.Clock } {
+    let req = try {
+        std.json.decode<protocol.ControlRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(rt.reply(false, "invalid JSON request"))
+        },
+    }
+    if req.cmd == protocol.CMD_HELLO || req.cmd == protocol.CMD_PING || req.cmd == protocol.CMD_MODULE_STATUS {
+        return std.json.encode(rt.reply(true, ""))
+    } else if req.cmd == protocol.CMD_MODULE_CONNECT {
+        match rt.connect(req.port, req.headset_id) {
+            .Ok(_) => return std.json.encode(rt.reply(true, "")),
+            .Err(msg) => return std.json.encode(rt.reply(false, msg)),
+        }
+    } else if req.cmd == protocol.CMD_MODULE_DISCONNECT {
+        rt.disconnect()
+        let _ = rt.publish_status()
+        return std.json.encode(rt.reply(true, ""))
+    }
+    std.json.encode(rt.reply(false, "unknown command: ${req.cmd}"))
+}
+
+/// Serve every control request that is queued right now. Returns how many were handled.
+pub fn Runtime.drain_control(mut rt: Runtime) -> u64 needs { std.sys.Fs, std.sys.Process, std.os.Libc, nng.Nng, std.sys.Clock, std.Unsafe } {
+    let handled: u64 = 0
+    loop {
+        let bytes = match nng.recv(rt.ctrl, nng.FLAG_NONBLOCK) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        let reply = match try { bytes.to_str()? } {
+            .Ok(text) => rt.handle_request(text),
+            .Err(_) => std.json.encode(rt.reply(false, "request is not valid UTF-8")),
+        }
+        let _ = nng.send_text(rt.ctrl, reply, 0)
+        handled += 1
+    }
+    handled
+}

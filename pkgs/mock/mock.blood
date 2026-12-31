@@ -1,0 +1,87 @@
+/// Synthetic MindWave TGAM stream for development without a headset.
+///
+/// `packet(tick)` returns one 50 ms TGAM frame (20 packets per second) carrying the same
+/// data rows a real MindWave sends: poor-signal, attention, meditation, occasional blink,
+/// raw samples at 512 Hz and EEG power bands once per second. Feeding these bytes into the
+/// real `tgam.Decoder` exercises the exact same path as hardware.
+namespace mock
+
+pub const TICK_NS: u64 = 50_000_000
+pub const TICKS_PER_EEG: u64 = 20
+pub const TICKS_PER_NO_CONTACT: u64 = 200
+pub const RAW_PER_TICK: u64 = 25
+
+/// True while the simulated headset is "off the head" (a short window every 10 seconds).
+pub fn no_skin_contact(tick: u64) -> bool {
+    let pos = tick % TICKS_PER_NO_CONTACT
+    pos >= 180 && pos <= 189
+}
+
+/// One frame's worth of EEG power bands (delta .. gamma_high), roughly in microvolt^2.
+pub fn bands(tick: u64) -> Vec<u32> {
+    let t = tick.to_f64()
+    [
+        clamp(120_000.0 + 60_000.0 * std.f64.sin(t * 0.03), 1.0, 16_000_000.0).to_u32()
+        clamp(60_000.0 + 30_000.0 * std.f64.sin(t * 0.05 + 0.4), 1.0, 16_000_000.0).to_u32()
+        clamp(40_000.0 + 25_000.0 * std.f64.sin(t * 0.07 + 0.9), 1.0, 16_000_000.0).to_u32()
+        clamp(35_000.0 + 20_000.0 * std.f64.sin(t * 0.09 + 1.5), 1.0, 16_000_000.0).to_u32()
+        clamp(20_000.0 + 12_000.0 * std.f64.sin(t * 0.11 + 2.1), 1.0, 16_000_000.0).to_u32()
+        clamp(15_000.0 + 9_000.0 * std.f64.sin(t * 0.13 + 2.7), 1.0, 16_000_000.0).to_u32()
+        clamp(8_000.0 + 5_000.0 * std.f64.sin(t * 0.17 + 3.2), 1.0, 16_000_000.0).to_u32()
+        clamp(6_000.0 + 4_000.0 * std.f64.sin(t * 0.19 + 3.9), 1.0, 16_000_000.0).to_u32()
+    ]
+}
+
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.max(lo, std.f64.min(hi, x))
+}
+
+/// Build the TGAM frame for `tick`.
+pub fn packet(tick: u64) -> Vec<u8> {
+    let payload = Vec.new()
+    let t = tick.to_f64()
+
+    let poor: u8 = if no_skin_contact(tick) { tgam.NO_SKIN_CONTACT } else { 0 }
+    payload.push(tgam.CODE_POOR_SIGNAL)
+    payload.push(poor)
+
+    let attention = clamp(50.0 + 35.0 * std.f64.sin(t * 0.07), 0.0, 100.0).to_u8()
+    payload.push(tgam.CODE_ATTENTION)
+    payload.push(attention)
+
+    let meditation = clamp(45.0 + 30.0 * std.f64.sin(t * 0.05 + 1.3), 0.0, 100.0).to_u8()
+    payload.push(tgam.CODE_MEDITATION)
+    payload.push(meditation)
+
+    if tick % 30 == 5 {
+        payload.push(tgam.CODE_BLINK)
+        payload.push(160)
+    }
+
+    // 25 raw samples at 512 Hz: a slow alpha-like tone plus a faster beta-like tone.
+    // TGAM multi-byte rows carry a VLENGTH byte: CODE 0x80, length 2, hi, lo.
+    for i in 0..RAW_PER_TICK {
+        let k = (tick * RAW_PER_TICK + i).to_f64()
+        let sample = 180.0 * std.f64.sin(k * 0.22) + 60.0 * std.f64.sin(k * 0.61)
+        let bits: u16 = sample.to_i16().to_u16()
+        payload.push(tgam.CODE_RAW)
+        payload.push(0x02)
+        payload.push((bits >> 8).to_u8())
+        payload.push((bits & 0xFF).to_u8())
+    }
+
+    if tick % TICKS_PER_EEG == 0 {
+        let b = bands(tick)
+        // CODE 0x83, VLENGTH 24, then 8 x 3-byte big-endian values.
+        payload.push(tgam.CODE_EEG_POWER)
+        payload.push(0x18)
+        for i in 0..b.len() {
+            let v = b[i]
+            payload.push((v >> 16).to_u8())
+            payload.push(((v >> 8) & 0xFF).to_u8())
+            payload.push((v & 0xFF).to_u8())
+        }
+    }
+
+    tgam.make_packet(payload)
+}

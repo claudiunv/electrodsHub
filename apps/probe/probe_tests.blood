@@ -1,0 +1,81 @@
+namespace biomon.probe
+
+test "request_for builds control JSON" {
+    let none: Vec<str> = []
+    assert request_for("ping", none) == "{\"cmd\":\"ping\"}"
+    assert request_for("hello", none) == "{\"cmd\":\"hello\"}"
+    assert request_for("list", none) == "{\"cmd\":\"module.list\"}"
+
+    let args: Vec<str> = ["tgam"]
+    assert request_for("status", args) == "{\"cmd\":\"module.status\",\"module\":\"tgam\"}"
+    assert request_for("signals", args) == "{\"cmd\":\"signal.list\",\"module\":\"tgam\"}"
+    assert request_for("disconnect", args) == "{\"cmd\":\"module.disconnect\",\"module\":\"tgam\"}"
+
+    let cargs: Vec<str> = ["tgam", "/dev/ttyUSB0"]
+    assert request_for("connect", cargs) == "{\"cmd\":\"module.connect\",\"module\":\"tgam\",\"port\":\"/dev/ttyUSB0\",\"headset_id\":\"\"}"
+    assert request_for("connect", args) == "{\"cmd\":\"module.connect\",\"module\":\"tgam\",\"port\":\"\",\"headset_id\":\"\"}"
+    let hargs: Vec<str> = ["tgam", "/dev/ttyUSB0", "0x0505"]
+    assert request_for("connect", hargs) == "{\"cmd\":\"module.connect\",\"module\":\"tgam\",\"port\":\"/dev/ttyUSB0\",\"headset_id\":\"0x0505\"}"
+
+    let aargs: Vec<str> = ["ecg1", "tcp://127.0.0.1:5581", "tcp://127.0.0.1:5580", "ecg", "acme_ecg"]
+    assert request_for("attach", aargs) == "{\"cmd\":\"module.attach\",\"module\":\"ecg1\",\"req_url\":\"tcp://127.0.0.1:5581\",\"pub_url\":\"tcp://127.0.0.1:5580\",\"kind\":\"ecg\",\"device\":\"acme_ecg\"}"
+    assert request_for("detach", args) == "{\"cmd\":\"module.detach\",\"module\":\"tgam\"}"
+}
+
+test "request_for escapes module and port" {
+    let args: Vec<str> = ["a\"b", "c\\d"]
+    let req = request_for("connect", args)
+    assert req == "{\"cmd\":\"module.connect\",\"module\":\"a\\\"b\",\"port\":\"c\\\\d\",\"headset_id\":\"\"}"
+}
+
+test "json_escape handles quotes, backslashes and control chars" {
+    assert json_escape("plain") == "plain"
+    assert json_escape("a\"b") == "a\\\"b"
+    assert json_escape("a\\b") == "a\\\\b"
+    assert json_escape("a\nb") == "a\\nb"
+    assert json_escape("a\rb\tc") == "a\\rb\\tc"
+    // multi-byte UTF-8 passes through unchanged
+    assert json_escape("héllo ⚡") == "héllo ⚡"
+}
+
+test "unknown command has no request" {
+    let none: Vec<str> = []
+    assert request_for("bogus", none) == ""
+}
+
+test "parse_args defaults" {
+    let args: Vec<str> = ["list"]
+    match parse_args(args) {
+        .Ok(o) => {
+            assert o.control_url == protocol.DEFAULT_CONTROL_URL
+            assert o.data_url == protocol.DEFAULT_DATA_URL
+            assert o.command == "list"
+            assert o.args.len() == 0
+            assert !o.help
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args options and command args" {
+    let args: Vec<str> = ["--control", "tcp://127.0.0.1:7000", "--data", "tcp://127.0.0.1:7001", "connect", "mock", "/dev/null"]
+    match parse_args(args) {
+        .Ok(o) => {
+            assert o.control_url == "tcp://127.0.0.1:7000"
+            assert o.data_url == "tcp://127.0.0.1:7001"
+            assert o.command == "connect"
+            assert o.args.len() == 2
+            assert o.args[0] == "mock"
+            assert o.args[1] == "/dev/null"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_args with no command shows help" {
+    let args: Vec<str> = []
+    match parse_args(args) {
+        .Ok(o) => assert o.help,
+        .Err(_) => assert false,
+    }
+}

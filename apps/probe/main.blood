@@ -1,0 +1,272 @@
+/// biomon-probe: command line client for biomon-server.
+///
+/// Sends one control request (`ping`, `hello`, `list`, `status`, `connect`, `disconnect`,
+/// `signals`, `send`) or subscribes to the data stream (`watch`) and prints messages.
+/// Useful for testing and debugging without the LÖVE client.
+namespace biomon.probe
+
+struct Options {
+    control_url: str
+    data_url: str
+    command: str
+    args: Vec<str>
+    help: bool
+}
+
+pub fn usage() -> str {
+    """
+    usage: biomon-probe [options] <command> [arguments]
+
+    Options:
+      --control <url>   server control socket (default tcp://127.0.0.1:5555)
+      --data <url>      server data socket (default tcp://127.0.0.1:5556)
+      --help             show this help
+
+    Commands:
+      ping                               check the server answers
+      hello                              server name and version
+      list                               list modules with live status
+      status <module>                  current status of one module
+      connect <module> [port] [headset_id]
+                                          open the module's device (RF dongle:
+                                          optional headset id like 0x0505; empty
+                                          or 0 means auto-connect)
+      disconnect <module>              close the module's device
+      attach <module> <req_url> <pub_url> [kind] [device]
+                                         attach a module to the server at runtime
+      detach <module>                  detach a module from the server
+      signals <module>                 signals offered by a module
+      send <json>                       send a raw control request
+      watch [prefix] [--seconds N]     subscribe to data messages (prefix default
+                                         "biomon/", seconds default 5, 0 = forever)
+    """
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Options, str> {
+    let control_url = protocol.DEFAULT_CONTROL_URL.clone()
+    let data_url = protocol.DEFAULT_DATA_URL.clone()
+    let rest = Vec.new()
+    let help = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if rest.len() == 0 && a == "--control" {
+            if i + 1 >= args.len() {
+                return .Err("--control needs a URL")
+            }
+            control_url = args[i + 1].clone()
+            i += 2
+        } else if rest.len() == 0 && a == "--data" {
+            if i + 1 >= args.len() {
+                return .Err("--data needs a URL")
+            }
+            data_url = args[i + 1].clone()
+            i += 2
+        } else if rest.len() == 0 && (a == "--help" || a == "-h") {
+            help = true
+            i += 1
+        } else {
+            rest.push(a.clone())
+            i += 1
+        }
+    }
+    if help || rest.len() == 0 {
+        return .Ok(Options { control_url: control_url, data_url: data_url, command: "", args: [], help: true })
+    }
+    let command = rest[0].clone()
+    let rest_args = Vec.new()
+    for j in 1..rest.len() {
+        rest_args.push(rest[j].clone())
+    }
+    .Ok(Options { control_url: control_url, data_url: data_url, command: command, args: rest_args, help: false })
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn eprint_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Build the control request JSON for a command.
+pub fn request_for(command: str, args: Vec<str>) -> str {
+    if command == "ping" {
+        "{\"cmd\":\"ping\"}"
+    } else if command == "hello" {
+        "{\"cmd\":\"hello\"}"
+    } else if command == "list" {
+        "{\"cmd\":\"module.list\"}"
+    } else if command == "status" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        "{\"cmd\":\"module.status\",\"module\":\"${json_escape(module)}\"}"
+    } else if command == "signals" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        "{\"cmd\":\"signal.list\",\"module\":\"${json_escape(module)}\"}"
+    } else if command == "connect" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        let port = if args.len() > 1 { args[1] } else { "" }
+        let headset_id = if args.len() > 2 { args[2] } else { "" }
+        "{\"cmd\":\"module.connect\",\"module\":\"${json_escape(module)}\",\"port\":\"${json_escape(port)}\",\"headset_id\":\"${json_escape(headset_id)}\"}"
+    } else if command == "disconnect" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        "{\"cmd\":\"module.disconnect\",\"module\":\"${json_escape(module)}\"}"
+    } else if command == "attach" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        let req_url = if args.len() > 1 { args[1] } else { "" }
+        let pub_url = if args.len() > 2 { args[2] } else { "" }
+        let kind = if args.len() > 3 { args[3] } else { "" }
+        let device = if args.len() > 4 { args[4] } else { "" }
+        "{\"cmd\":\"module.attach\",\"module\":\"${json_escape(module)}\",\"req_url\":\"${json_escape(req_url)}\",\"pub_url\":\"${json_escape(pub_url)}\",\"kind\":\"${json_escape(kind)}\",\"device\":\"${json_escape(device)}\"}"
+    } else if command == "detach" {
+        let module = if args.len() > 0 { args[0] } else { "" }
+        "{\"cmd\":\"module.detach\",\"module\":\"${json_escape(module)}\"}"
+    } else {
+        ""
+    }
+}
+
+priv fn command_ok(reply: str) -> bool {
+    let parsed = try {
+        std.json.decode<protocol.Response>(reply)?
+    }
+    match parsed {
+        .Ok(r) => r.ok,
+        .Err(_) => false,
+    }
+}
+
+/// Run a control command and print the reply. Returns the process exit code.
+pub fn run_control(control_url: str, command: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, nng.Nng, std.Unsafe } {
+    let request = if command == "send" {
+        if args.len() > 0 {
+            args[0].clone()
+        } else {
+            eprint_line("biomon-probe: send needs a JSON argument")
+            return 2
+        }
+    } else {
+        let req = request_for(command, args)
+        if req.is_empty() {
+            eprint_line("biomon-probe: unknown command: $command (try --help)")
+            return 2
+        }
+        req
+    }
+    let reply = match nng.request(control_url, request, 1000, 10000) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            eprint_line("biomon-probe: $msg")
+            return 1
+        },
+    }
+    let pretty = try {
+        std.json.format_pretty(reply)?
+    } catch {
+        std.json.Bad { .. } => reply.clone(),
+    }
+    print_line("$pretty\n")
+    if command_ok(reply) { 0 } else { 1 }
+}
+
+/// Subscribe to `prefix` on the server's data socket and print messages.
+pub fn run_watch(data_url: str, prefix: str, seconds: f64) -> u8 needs { std.sys.Stdio, std.sys.Clock, nng.Nng, std.Unsafe } {
+    let sub = match nng.open_sub() {
+        .Ok(s) => s,
+        .Err(rc) => {
+            eprint_line("biomon-probe: cannot open sub socket: ${nng.error_text(rc)}")
+            return 1
+        },
+    }
+    let _ = nng.set_ms(sub, "reconnect-time-min", 50)
+    let _ = nng.set_ms(sub, "reconnect-time-max", 250)
+    let rcs = nng.subscribe(sub, prefix)
+    if rcs != 0 {
+        eprint_line("biomon-probe: cannot subscribe: ${nng.error_text(rcs)}")
+        let _ = nng.close(sub)
+        return 1
+    }
+    let rcd = nng.dial(sub, data_url, nng.FLAG_NONBLOCK)
+    if rcd != 0 {
+        eprint_line("biomon-probe: cannot dial $data_url: ${nng.error_text(rcd)}")
+        let _ = nng.close(sub)
+        return 1
+    }
+    let window_ns: u64 = if seconds <= 0.0 { 0 } else { (seconds * 1_000_000_000.0).to_u64() }
+    let deadline = std.perf.now_ns() + window_ns
+    while true {
+        match nng.recv_text(sub, nng.FLAG_NONBLOCK) {
+            .Ok(text) => print_line("$text\n"),
+            .Err(_) => {},
+        }
+        if seconds > 0.0 && std.perf.now_ns() >= deadline {
+            break
+        }
+        std.time.sleep(std.time.nanos(500_000))
+    }
+    let _ = nng.close(sub)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, nng.Nng } {
+        let opts = match parse_args(std.os.args()) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                eprint_line("biomon-probe: $msg")
+                return 2
+            },
+        }
+        if opts.help {
+            print_line("${usage()}\n")
+            return 0
+        }
+        if opts.command == "watch" {
+            let prefix = "biomon/"
+            let seconds: f64 = 5.0
+            let i: u64 = 0
+            while i < opts.args.len() {
+                let a = opts.args[i]
+                if a == "--seconds" {
+                    if i + 1 >= opts.args.len() {
+                        eprint_line("biomon-probe: --seconds needs a number")
+                        return 2
+                    }
+                    let parsed = try {
+                        std.num.parse_f64(opts.args[i + 1])?
+                    } catch {
+                        std.Malformed { .. } => return 2,
+                    }
+                    seconds = parsed
+                    i += 2
+                } else {
+                    prefix = a.clone()
+                    i += 1
+                }
+            }
+            return run_watch(opts.data_url, prefix, seconds)
+        }
+        run_control(opts.control_url, opts.command, opts.args)
+    }
+}

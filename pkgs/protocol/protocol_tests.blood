@@ -1,0 +1,262 @@
+namespace protocol
+
+test "topic composes prefix, module and signal" {
+    assert topic("tgam", SIG_ATTENTION) == "biomon/tgam/attention"
+    assert topic("mock", SIG_RAW) == "biomon/mock/raw"
+}
+
+test "split_message separates topic and payload" {
+    let m = split_message("biomon/tgam/attention {\"v\":78,\"ts_ms\":1}")
+    if m is .Some((topic_name, payload)) {
+        assert topic_name == "biomon/tgam/attention"
+        assert payload == "{\"v\":78,\"ts_ms\":1}"
+    } else {
+        assert false
+    }
+}
+
+test "split_message returns none without a space" {
+    assert split_message("nospace") == Option.None
+}
+
+test "signal message roundtrip" {
+    let msg = signal_message("tgam", SIG_ATTENTION, 78, 1234)
+    let (t, p) = split_message(msg) ?? ("", "")
+    assert t == "biomon/tgam/attention"
+    let v = try {
+        std.json.decode<SignalValue>(p)?
+    } catch {
+        std.json.Bad { .. } => SignalValue { v: -1, ts_ms: 0 },
+    }
+    assert v.v == 78
+    assert v.ts_ms == 1234
+}
+
+test "status message roundtrip" {
+    let s = ModuleStatus {
+        module: "tgam"
+        kind: "eeg"
+        device: DEVICE_TGAM_EEG
+        state: STATE_CONNECTED
+        skin_contact: true
+        poor_signal: 0
+        port: "/dev/ttyUSB0"
+        message: ""
+        ts_ms: 42
+    }
+    let msg = status_message(s)
+    let (t, p) = split_message(msg) ?? ("", "")
+    assert t == "biomon/tgam/status"
+    let back = try {
+        std.json.decode<ModuleStatus>(p)?
+    } catch {
+        std.json.Bad { .. } => ModuleStatus { module: "" },
+    }
+    assert back.module == "tgam"
+    assert back.state == STATE_CONNECTED
+    assert back.skin_contact
+    assert back.ts_ms == 42
+}
+
+test "eeg message roundtrip" {
+    let b = EegBands {
+        module: "mock"
+        ts_ms: 7
+        delta: 10
+        theta: 20
+        alpha_low: 30
+        alpha_high: 40
+        beta_low: 50
+        beta_high: 60
+        gamma_low: 70
+        gamma_high: 80
+    }
+    let msg = eeg_message(b)
+    let (t, p) = split_message(msg) ?? ("", "")
+    assert t == "biomon/mock/eeg"
+    let back = try {
+        std.json.decode<EegBands>(p)?
+    } catch {
+        std.json.Bad { .. } => EegBands { module: "" }
+    }
+    assert back.beta_low == 50
+    assert back.gamma_high == 80
+}
+
+test "control request decodes optional fields" {
+    let r = try {
+        std.json.decode<ControlRequest>("{\"cmd\":\"module.connect\",\"module\":\"tgam\",\"port\":\"/dev/ttyUSB0\"}")?
+    } catch {
+        std.json.Bad { .. } => ControlRequest { cmd: "bad" }
+    }
+    assert r.cmd == CMD_MODULE_CONNECT
+    assert r.module == "tgam"
+    assert r.port == "/dev/ttyUSB0"
+    let r2 = try {
+        std.json.decode<ControlRequest>("{\"cmd\":\"module.list\"}")?
+    } catch {
+        std.json.Bad { .. } => ControlRequest { cmd: "bad" }
+    }
+    assert r2.module == ""
+    assert r2.port == ""
+}
+
+test "response with absent status encodes and decodes" {
+    let r = Response { ok: true, cmd: CMD_PING }
+    let encoded = std.json.encode(r)
+    let back = try {
+        std.json.decode<Response>(encoded)?
+    } catch {
+        std.json.Bad { .. } => Response { ok: false }
+    }
+    assert back.ok
+    assert back.cmd == CMD_PING
+    assert back.status is .None
+}
+
+test "response with status encodes and decodes" {
+    let s = ModuleStatus { module: "tgam", state: STATE_NO_CONTACT, skin_contact: false, poor_signal: 200 }
+    let r = Response { ok: true, cmd: CMD_MODULE_STATUS, module: "tgam", status: .Some(s) }
+    let encoded = std.json.encode(r)
+    let back = try {
+        std.json.decode<Response>(encoded)?
+    } catch {
+        std.json.Bad { .. } => Response { ok: false }
+    }
+    assert back.ok
+    if back.status is .Some(st) {
+        assert st.state == STATE_NO_CONTACT
+        assert st.poor_signal == 200
+        assert !st.skin_contact
+    } else {
+        assert false
+    }
+}
+
+test "module reply converts to status" {
+    let r = ModuleReply {
+        ok: true
+        module: "tgam"
+        device: DEVICE_TGAM_EEG
+        state: STATE_CONNECTED
+        skin_contact: true
+        poor_signal: 3
+        port: "/dev/ttyUSB0"
+        ts_ms: 99
+    }
+    let s = r.to_status()
+    assert s.module == "tgam"
+    assert s.device == DEVICE_TGAM_EEG
+    assert s.state == STATE_CONNECTED
+    assert s.skin_contact
+    assert s.poor_signal == 3
+    assert s.port == "/dev/ttyUSB0"
+    assert s.ts_ms == 99
+    assert s.is_connected()
+}
+
+test "disconnected is not connected" {
+    let s = ModuleStatus { module: "m", state: STATE_DISCONNECTED }
+    assert !s.is_connected()
+    let s2 = ModuleStatus { module: "m", state: STATE_NO_CONTACT }
+    assert s2.is_connected()
+}
+
+test "tgam signals include the documented signals" {
+    let sigs = tgam_signals()
+    assert sigs.contains("attention")
+    assert sigs.contains("meditation")
+    assert sigs.contains("delta")
+    assert sigs.contains("theta")
+    assert sigs.contains("alpha_low")
+    assert sigs.contains("alpha_high")
+    assert sigs.contains("beta_low")
+    assert sigs.contains("beta_high")
+    assert sigs.contains("blink")
+    assert sigs.contains("raw")
+    assert sigs.contains("status")
+}
+
+test "headset_id_text formats 16-bit ids as hex" {
+    assert headset_id_text(0x0505) == "0x0505"
+    assert headset_id_text(0x0001) == "0x0001"
+    assert headset_id_text(0xABCD) == "0xabcd"
+    assert headset_id_text(0) == "0x0000"
+}
+
+test "parse_headset_id accepts empty, auto, hex and decimal" {
+    assert parse_headset_id("") == Result.Ok(0)
+    assert parse_headset_id("auto") == Result.Ok(0)
+    assert parse_headset_id("any") == Result.Ok(0)
+    assert parse_headset_id("0x0505") == Result.Ok(0x0505)
+    assert parse_headset_id("0X0001") == Result.Ok(1)
+    assert parse_headset_id("0xAB") == Result.Ok(0xAB)
+    assert parse_headset_id("ABCD") == Result.Ok(0xABCD)
+    assert parse_headset_id("abcd") == Result.Ok(0xABCD)
+    assert parse_headset_id("1234") == Result.Ok(1234)
+}
+
+test "parse_headset_id rejects invalid ids" {
+    match parse_headset_id("0x") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("headset id"),
+    }
+    match parse_headset_id("0x12345") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("headset id"),
+    }
+    match parse_headset_id("0xZZ") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("headset id"),
+    }
+    match parse_headset_id("xyz") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("headset id"),
+    }
+    match parse_headset_id("70000") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("out of range"),
+    }
+}
+
+test "headset_id survives module status roundtrip" {
+    let r = ModuleReply {
+        ok: true
+        module: "tgam"
+        device: DEVICE_TGAM_EEG
+        state: STATE_CONNECTED
+        skin_contact: true
+        poor_signal: 0
+        port: "/dev/ttyUSB0"
+        headset_id: "0x0505"
+        ts_ms: 1
+    }
+    let s = r.to_status()
+    assert s.headset_id == "0x0505"
+    let msg = status_message(s)
+    let (t, p) = split_message(msg) ?? ("", "")
+    assert t == "biomon/tgam/status"
+    let back = try {
+        std.json.decode<ModuleStatus>(p)?
+    } catch {
+        std.json.Bad { .. } => ModuleStatus { module: "" },
+    }
+    assert back.headset_id == "0x0505"
+}
+
+test "control request decodes headset_id" {
+    let r = try {
+        std.json.decode<ControlRequest>("{\"cmd\":\"module.connect\",\"module\":\"tgam\",\"headset_id\":\"0x0505\"}")?
+    } catch {
+        std.json.Bad { .. } => ControlRequest { cmd: "bad" }
+    }
+    assert r.cmd == CMD_MODULE_CONNECT
+    assert r.headset_id == "0x0505"
+    assert r.port == ""
+    assert r.req_url == ""
+}
+
+test "searching is not a connected state" {
+    let s = ModuleStatus { module: "tgam", state: STATE_SEARCHING }
+    assert !s.is_connected()
+}

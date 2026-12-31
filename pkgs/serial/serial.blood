@@ -1,0 +1,68 @@
+/// Serial port helpers for attaching a MindWave RF-USB dongle (`/dev/ttyUSB0`, 115200)
+/// or a direct ThinkGear/Bluetooth SPP headset (`/dev/rfcomm0`, 57600).
+///
+/// The port is configured by running the system `stty` (raw 8N1, no echo, no flow control)
+/// and is then opened non-blocking so the module event loop can multiplex serial reads and
+/// writes with the NNG control socket.
+namespace serial
+
+/// Configure `path` for TGAM: `raw -echo cs8 -cstopb -parenb -crtscts` at `baud`
+/// (115200 for the MindWave RF-USB dongle, 57600 for direct Bluetooth SPP).
+/// On failure the result carries stty's own error text.
+pub fn configure(path: str, baud: u32) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("stty")
+    let flag = if std.os.target() is .MacOs { "-f" } else { "-F" }
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "$baud")
+    std.sys.arg(mut cmd, "raw")
+    std.sys.arg(mut cmd, "-echo")
+    std.sys.arg(mut cmd, "cs8")
+    std.sys.arg(mut cmd, "-cstopb")
+    std.sys.arg(mut cmd, "-parenb")
+    std.sys.arg(mut cmd, "-crtscts")
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => match out.status {
+            .Code { code } => {
+                if code == 0 {
+                    .Ok(())
+                } else {
+                    let detail = out.stderr.trim()
+                    if detail.is_empty() {
+                        .Err("stty failed for $path (exit $code)")
+                    } else {
+                        .Err("stty failed for $path: $detail")
+                    }
+                }
+            }
+            _ => .Err("stty failed for $path"),
+        },
+        .Err(e) => .Err("cannot run stty: $e"),
+    }
+}
+
+/// Open `path` for non-blocking reading only.
+pub fn open(path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    match try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)? } {
+        .Ok(fd) => .Ok(fd),
+        .Err(e) => .Err("cannot open $path: $e"),
+    }
+}
+
+/// Open `path` for reading and writing, then switch the descriptor to non-blocking mode
+/// (the MindWave RF dongle needs writes for RF connect/disconnect commands and non-blocking
+/// reads for the event loop).
+pub fn open_rw(path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs, std.os.Libc } {
+    let fd = match try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)? } {
+        .Ok(f) => f,
+        .Err(e) => return .Err("cannot open $path: $e"),
+    }
+    let raw = fd.borrow().raw_fd()
+    match try { std.os.fcntl_nonblocking(raw, true)? } {
+        .Ok(_) => .Ok(fd),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err("cannot make $path non-blocking: $e")
+        },
+    }
+}

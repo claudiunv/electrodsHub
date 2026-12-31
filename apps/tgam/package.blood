@@ -1,0 +1,11 @@
+Package {
+    name: "biomon-tgam"
+    version: "0.1.0"
+    entry: "biomon.tgam.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "nng", allow_ffi: true }
+        Dep { name: "module", allow_ffi: true }
+        Dep { name: "protocol" }
+    ]
+}
